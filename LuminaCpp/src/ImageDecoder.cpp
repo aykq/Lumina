@@ -738,7 +738,8 @@ static bool DecodeWithWIC(const std::wstring& path, DecodeOutput& out)
     IWICBitmapDecoder* decoder = nullptr;
     HRESULT hr = wic->CreateDecoderFromFilename(
         path.c_str(), nullptr, GENERIC_READ,
-        WICDecodeMetadataCacheOnLoad, &decoder);
+        WICDecodeMetadataCacheOnDemand,  // OnLoad rejects the whole file when any EXIF tag is malformed
+        &decoder);
     if (FAILED(hr)) { wic->Release(); return false; }
 
     IWICBitmapFrameDecode* frame = nullptr;
@@ -1416,7 +1417,8 @@ static bool ExtractMetaWIC(const std::wstring& path, DecodeOutput& out)
     IWICBitmapDecoder* decoder = nullptr;
     HRESULT hr = wic->CreateDecoderFromFilename(
         path.c_str(), nullptr, GENERIC_READ,
-        WICDecodeMetadataCacheOnLoad, &decoder);
+        WICDecodeMetadataCacheOnDemand,  // OnLoad rejects the whole file when any EXIF tag is malformed
+        &decoder);
     if (FAILED(hr)) { wic->Release(); return false; }
 
     IWICBitmapFrameDecode* frame = nullptr;

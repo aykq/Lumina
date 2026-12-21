@@ -47,7 +47,8 @@ struct DecodeOutput
 // Desteklenen tüm formatları 32bpp BGRA pre-multiplied piksellere decode eder.
 // EXIF yönelimi (Orientation tag) otomatik uygulanır.
 // Başarılıysa true döner ve out.pixels dolu olur.
-bool DecodeImage(const std::wstring& path, DecodeOutput& out);
+// maxThreads: 0 = all logical cores, 1 = decode on the calling thread only (keeps its priority).
+bool DecodeImage(const std::wstring& path, DecodeOutput& out, int maxThreads = 0);
 
 // Piksel decode YAPMADAN sadece metadata alanlarını doldurur:
 // width, height, format, dateTaken, cameraMake, cameraModel, aperture,
@@ -61,7 +62,11 @@ bool ExtractImageMeta(const std::wstring& path, DecodeOutput& out);
 // Başarılıysa true döner; pixelsOut BGRA pre-multiplied, boyut widthOut × heightOut.
 bool DecodeImageForThumbnail(const std::wstring& path, UINT targetH,
                               std::vector<uint8_t>& pixelsOut,
-                              UINT& widthOut, UINT& heightOut);
+                              UINT& widthOut, UINT& heightOut,
+                              int maxThreads = 0, bool allowFullHeicDecode = true);
+
+bool ScaleToThumbnail(const std::vector<uint8_t>& pixels, UINT width, UINT height, UINT targetH,
+                      std::vector<uint8_t>& pixelsOut, UINT& widthOut, UINT& heightOut);
 
 // Ham PNG byte'larını BGRA pre-multiplied piksel dizisine dönüştürür.
 // WIC kullanır; çağıran thread'de CoInitialize yapılmış olmalı.

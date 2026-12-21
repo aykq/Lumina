@@ -770,9 +770,12 @@ static bool DecodeWithWIC(const std::wstring& path, DecodeOutput& out)
 
     if (transform != WICBitmapTransformRotate0)
     {
-        if (SUCCEEDED(wic->CreateBitmapFlipRotator(&rotator)))
+        // Rotating straight from the decoder makes WIC re-decode the file for every strip of columns
+        IWICBitmap* cached = nullptr;
+        if (SUCCEEDED(wic->CreateBitmapFromSource(converter, WICBitmapCacheOnLoad, &cached))
+            && SUCCEEDED(wic->CreateBitmapFlipRotator(&rotator)))
         {
-            if (SUCCEEDED(rotator->Initialize(converter, transform)))
+            if (SUCCEEDED(rotator->Initialize(cached, transform)))
                 source = rotator;
             else
             {
@@ -780,6 +783,7 @@ static bool DecodeWithWIC(const std::wstring& path, DecodeOutput& out)
                 rotator = nullptr;
             }
         }
+        if (cached) cached->Release();
     }
 
     UINT w = 0, h = 0;
@@ -968,7 +972,15 @@ static bool TryDecodeHEIFWithWIC(const std::wstring& path, DecodeOutput& out)
     return true;
 }
 
-static bool DecodeHEIF(const std::wstring& path, DecodeOutput& out)
+static int ResolveDecodeThreads(int maxThreads)
+{
+    if (maxThreads > 0) return maxThreads;
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    return si.dwNumberOfProcessors > 0 ? static_cast<int>(si.dwNumberOfProcessors) : 1;
+}
+
+static bool DecodeHEIF(const std::wstring& path, DecodeOutput& out, int maxThreads)
 {
     // WIC-first: donanım hızlandırmalı decode — başarısızsa libheif'e düş
     if (TryDecodeHEIFWithWIC(path, out))
@@ -1001,13 +1013,10 @@ static bool DecodeHEIF(const std::wstring& path, DecodeOutput& out)
 
     heif_context* ctx = heif_context_alloc();
 
-    // Tüm mantıksal işlemci çekirdeklerini decode'a tahsis et
     {
-        SYSTEM_INFO si{};
-        GetSystemInfo(&si);
-        int nThreads = static_cast<int>(si.dwNumberOfProcessors);
-        if (nThreads < 1) nThreads = 1;
-        heif_context_set_max_decoding_threads(ctx, nThreads);
+        const int nThreads = ResolveDecodeThreads(maxThreads);
+        // Worker threads don't inherit the caller's low priority; 0 keeps tiles on this thread.
+        heif_context_set_max_decoding_threads(ctx, nThreads == 1 ? 0 : nThreads);
     }
 
     // Bellek üzerinden oku (Windows yolu dönüşümü gerekmez)
@@ -1113,22 +1122,21 @@ static bool DecodeHEIF(const std::wstring& path, DecodeOutput& out)
 
 // ─── JXL decoder (libjxl) ────────────────────────────────────────────────────
 
-static bool DecodeJXL(const std::wstring& path, DecodeOutput& out)
+static bool DecodeJXL(const std::wstring& path, DecodeOutput& out, int maxThreads)
 {
     auto data = ReadFileBytes(path);
     if (data.empty()) return false;
 
-    // Tüm mantıksal çekirdekleri decode'a tahsis et
-    SYSTEM_INFO jxlSi{};
-    GetSystemInfo(&jxlSi);
-    const size_t nJxlThreads = jxlSi.dwNumberOfProcessors > 0
-                                   ? static_cast<size_t>(jxlSi.dwNumberOfProcessors) : 1;
-    void* jxlRunner = JxlThreadParallelRunnerCreate(nullptr, nJxlThreads);
+    const int nJxlThreads = ResolveDecodeThreads(maxThreads);
+    void* jxlRunner = nJxlThreads > 1
+                          ? JxlThreadParallelRunnerCreate(nullptr, static_cast<size_t>(nJxlThreads))
+                          : nullptr;
 
     JxlDecoder* dec = JxlDecoderCreate(nullptr);
-    if (!dec) { JxlThreadParallelRunnerDestroy(jxlRunner); return false; }
+    if (!dec) { if (jxlRunner) JxlThreadParallelRunnerDestroy(jxlRunner); return false; }
 
-    JxlDecoderSetParallelRunner(dec, JxlThreadParallelRunner, jxlRunner);
+    if (jxlRunner)
+        JxlDecoderSetParallelRunner(dec, JxlThreadParallelRunner, jxlRunner);
 
     JxlDecoderSubscribeEvents(dec,
         JXL_DEC_BASIC_INFO | JXL_DEC_COLOR_ENCODING | JXL_DEC_FRAME | JXL_DEC_FULL_IMAGE
@@ -1276,7 +1284,7 @@ static bool DecodeJXL(const std::wstring& path, DecodeOutput& out)
     }
 
     JxlDecoderDestroy(dec);
-    JxlThreadParallelRunnerDestroy(jxlRunner);
+    if (jxlRunner) JxlThreadParallelRunnerDestroy(jxlRunner);
 
     if (!success) { out.pixels.clear(); out.frames.clear(); return false; }
 
@@ -1326,7 +1334,7 @@ static bool AvifFrameToPixels(avifDecoder* decoder, std::vector<uint8_t>& outPix
     return ok;
 }
 
-static bool DecodeAVIF(const std::wstring& path, DecodeOutput& out)
+static bool DecodeAVIF(const std::wstring& path, DecodeOutput& out, int maxThreads)
 {
     auto data = ReadFileBytes(path);
     if (data.empty()) return false;
@@ -1334,13 +1342,7 @@ static bool DecodeAVIF(const std::wstring& path, DecodeOutput& out)
     avifDecoder* decoder = avifDecoderCreate();
     if (!decoder) return false;
 
-    // Tüm mantıksal çekirdekleri kullan
-    {
-        SYSTEM_INFO avifSi{};
-        GetSystemInfo(&avifSi);
-        decoder->maxThreads = static_cast<int>(avifSi.dwNumberOfProcessors);
-        if (decoder->maxThreads < 1) decoder->maxThreads = 1;
-    }
+    decoder->maxThreads = ResolveDecodeThreads(maxThreads);
 
     if (avifDecoderSetIOMemory(decoder, data.data(), data.size()) != AVIF_RESULT_OK
         || avifDecoderParse(decoder) != AVIF_RESULT_OK)
@@ -1710,7 +1712,7 @@ bool ExtractImageMeta(const std::wstring& path, DecodeOutput& out)
 
 // ─── Ana dispatch ─────────────────────────────────────────────────────────────
 
-bool DecodeImage(const std::wstring& path, DecodeOutput& out)
+bool DecodeImage(const std::wstring& path, DecodeOutput& out, int maxThreads)
 {
     // Uzantıyı büyük harfe çevirerek belirle
     auto dot = path.rfind(L'.');
@@ -1728,11 +1730,11 @@ bool DecodeImage(const std::wstring& path, DecodeOutput& out)
     if (ext == L"WEBP")
         ok = DecodeWebP(path, out);
     else if (ext == L"HEIC" || ext == L"HEIF")
-        ok = DecodeHEIF(path, out);
+        ok = DecodeHEIF(path, out, maxThreads);
     else if (ext == L"JXL")
-        ok = DecodeJXL(path, out);
+        ok = DecodeJXL(path, out, maxThreads);
     else if (ext == L"AVIF")
-        ok = DecodeAVIF(path, out);
+        ok = DecodeAVIF(path, out, maxThreads);
     else
         ok = DecodeWithWIC(path, out);  // JPEG, PNG, BMP, GIF, TIFF, ICO
 
@@ -1791,22 +1793,9 @@ static bool DecodeThumbWithWIC(const std::wstring& path, UINT targetH,
     frame->Release();
     if (FAILED(hr)) { converter->Release(); wic->Release(); return false; }
 
-    IWICBitmapSource*      source  = converter;
-    IWICBitmapFlipRotator* rotator = nullptr;
     const WICBitmapTransformOptions transform = ExifOrientationToTransform(orientation);
-    if (transform != WICBitmapTransformRotate0 && SUCCEEDED(wic->CreateBitmapFlipRotator(&rotator)))
-    {
-        if (SUCCEEDED(rotator->Initialize(converter, transform)))
-        {
-            source = rotator;
-            source->GetSize(&srcW, &srcH);  // 90/270 dönüşte w ve h yer değiştirir
-        }
-        else
-        {
-            rotator->Release();
-            rotator = nullptr;
-        }
-    }
+    const bool sideways = orientation >= 5 && orientation <= 8;
+    if (sideways) std::swap(srcW, srcH);
 
     // En-boy oranını koru, hedef yüksekliğe ölçekle
     UINT dstH = (srcH < targetH) ? srcH : targetH;
@@ -1817,16 +1806,31 @@ static bool DecodeThumbWithWIC(const std::wstring& path, UINT targetH,
     // (lazy pull model — tam çözünürlük buffer tahsis edilmez)
     IWICBitmapScaler* scaler = nullptr;
     hr = wic->CreateBitmapScaler(&scaler);
-    if (FAILED(hr)) { if (rotator) rotator->Release(); converter->Release(); wic->Release(); return false; }
+    if (FAILED(hr)) { converter->Release(); wic->Release(); return false; }
 
-    hr = scaler->Initialize(source, dstW, dstH, WICBitmapInterpolationModeFant);
-    if (rotator) rotator->Release();
+    hr = scaler->Initialize(converter, sideways ? dstH : dstW, sideways ? dstW : dstH,
+                            WICBitmapInterpolationModeFant);
     converter->Release();
-    if (FAILED(hr)) { scaler->Release(); wic->Release(); return false; }
 
-    pixelsOut.resize(static_cast<size_t>(dstW) * dstH * 4);
-    hr = scaler->CopyPixels(nullptr, dstW * 4,
-                            static_cast<UINT>(pixelsOut.size()), pixelsOut.data());
+    // Scale first, rotate the small copy: rotating the decoder output re-decodes the file per strip
+    IWICBitmap*            smallBmp= nullptr;
+    IWICBitmapFlipRotator* rotator = nullptr;
+    IWICBitmapSource*      source  = scaler;
+    if (SUCCEEDED(hr) && transform != WICBitmapTransformRotate0)
+    {
+        hr = wic->CreateBitmapFromSource(scaler, WICBitmapCacheOnLoad, &smallBmp);
+        if (SUCCEEDED(hr)) hr = wic->CreateBitmapFlipRotator(&rotator);
+        if (SUCCEEDED(hr)) hr = rotator->Initialize(smallBmp, transform);
+        source = rotator;
+    }
+    if (SUCCEEDED(hr))
+    {
+        pixelsOut.resize(static_cast<size_t>(dstW) * dstH * 4);
+        hr = source->CopyPixels(nullptr, dstW * 4,
+                                static_cast<UINT>(pixelsOut.size()), pixelsOut.data());
+    }
+    if (rotator) rotator->Release();
+    if (smallBmp) smallBmp->Release();
     scaler->Release();
     wic->Release();
 
@@ -1855,7 +1859,8 @@ static void ScalePixelsNN(const std::vector<uint8_t>& src, UINT srcW, UINT srcH,
 
 bool DecodeImageForThumbnail(const std::wstring& path, UINT targetH,
                               std::vector<uint8_t>& pixelsOut,
-                              UINT& widthOut, UINT& heightOut)
+                              UINT& widthOut, UINT& heightOut,
+                              int maxThreads, bool allowFullHeicDecode)
 {
     // WIC hızlı yolu (JPEG, PNG, BMP, TIFF, GIF, ICO) — HEIC/HEIF için atlanır:
     // sistem WIC HEIC codec'i ICC renk dönüşümü yapmaz, EXIF yönelimi uygulamaz;
@@ -1898,13 +1903,14 @@ bool DecodeImageForThumbnail(const std::wstring& path, UINT targetH,
                     widthOut = dstW; heightOut = dstH;
                     return true;
                 }
+                if (!allowFullHeicDecode) return false;
             }
         }
     }
 
     // Yedek: tam decode + nearest-neighbor ölçekleme (WebP, JXL, AVIF, gömülü thumb'sız HEIC)
     DecodeOutput decoded;
-    if (!DecodeImage(path, decoded)) return false;
+    if (!DecodeImage(path, decoded, maxThreads)) return false;
 
     const uint8_t* srcPixels = nullptr;
     UINT srcW = 0, srcH = 0;
@@ -1931,6 +1937,18 @@ bool DecodeImageForThumbnail(const std::wstring& path, UINT targetH,
 
     widthOut  = dstW;
     heightOut = dstH;
+    return true;
+}
+
+bool ScaleToThumbnail(const std::vector<uint8_t>& pixels, UINT width, UINT height, UINT targetH,
+                      std::vector<uint8_t>& pixelsOut, UINT& widthOut, UINT& heightOut)
+{
+    if (width == 0 || height == 0 || pixels.size() < static_cast<size_t>(width) * height * 4)
+        return false;
+    heightOut = (height < targetH) ? height : targetH;
+    widthOut  = width * heightOut / height;
+    if (widthOut < 1) widthOut = 1;
+    ScalePixelsNN(pixels, width, height, pixelsOut, widthOut, heightOut);
     return true;
 }
 

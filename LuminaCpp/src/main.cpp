@@ -22,6 +22,8 @@
 #include <mutex>               // std::mutex
 #include <condition_variable>  // location prefetch worker
 #include <semaphore>           // std::counting_semaphore
+#include <chrono>
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>              // fopen, fwprintf (disk cache I/O)
 #include "Renderer.h"
@@ -154,8 +156,8 @@ static std::atomic<int>       g_locationConsentAtomic{0};  // 0=NotAsked, 1=Enab
 
 static std::mutex                                       g_cacheMutex;
 static std::unordered_map<std::wstring, DecodeResult*> g_decodeCache;
-static constexpr size_t                                kCacheMaxSize   = 24;  // ~1.15GB (12MP HEIC × 24)
-static constexpr int                                   kPrefetchRange  = 8;   // ±8 = 16 komşu
+static constexpr size_t                                kCacheMaxSize   = 8;   // ~390MB (12MP × 8)
+static constexpr int                                   kPrefetchRange  = 2;
 
 // --- GPS adres (Photon reverse geocoding) in-process + disk cache ---
 // Key: ~50m hassasiyetle yuvarlanmış "%.4f,%.4f", Value: konum adı
@@ -179,30 +181,51 @@ static std::mutex                                       g_metaCacheMutex;
 static std::unordered_map<std::wstring, ImageInfo>      g_metaCache;
 static constexpr size_t                                 kMetaCacheMaxSize = 256;
 
-// Path-based prefetch iptal seti: decode tamamlandığında path hâlâ
-// isteniyorsa cache'e eklenir, yoksa sonuç atılır.
-static std::mutex                                        g_prefetchDesiredMutex;
-static std::unordered_set<std::wstring>                  g_prefetchDesired;
+// --- Background decode queue ---
+enum class BgKind { Full, Thumb, HeicThumb };
+struct BgJob { BgKind kind; std::wstring path; };
 
-// Aynı anda en fazla 4 ağır decode (CPU thrash önlemi: her biri ~100ms, 6 foto/sn için yeterli)
-static std::counting_semaphore<16>                       g_prefetchSemaphore{4};
-// HEIC/HEIF için ek throttle: max 2 eş zamanlı; libheif fallback aktifken
-// yazılım H.265 decode'un CPU'yu doyurmasını önler
-static std::counting_semaphore<4>                        g_heicPrefetchSemaphore{2};
+struct BgQueue
+{
+    std::mutex                               mutex;
+    std::condition_variable                  cv;
+    std::deque<BgJob>                        jobs;
+    std::unordered_set<std::wstring>         desired;
+    std::chrono::steady_clock::time_point    heavyAfter{};
+    bool                                     thumbsFirst = true;
+    bool                                     stop = false;
+};
+// Leaked on purpose: the detached worker may still touch it while the process exits.
+static BgQueue& g_bg = *new BgQueue();
+
+static constexpr auto kHeavyOpenDelay = std::chrono::milliseconds(700);
+static constexpr auto kHeavyMinGap    = std::chrono::milliseconds(300);
+
+// Superseded decodes give up while waiting here, so a held arrow key can't pile up full decodes.
+static std::counting_semaphore<2> g_mainDecodeSlots{2};
+
+static void LowerWorkerPriority()
+{
+    // Not THREAD_MODE_BACKGROUND_BEGIN: it also drops I/O priority, and thumbnails stall while the disk is busy.
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+    THREAD_POWER_THROTTLING_STATE eco{};
+    eco.Version     = THREAD_POWER_THROTTLING_CURRENT_VERSION;
+    eco.ControlMask = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
+    eco.StateMask   = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
+    SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &eco, sizeof(eco));
+}
 
 // --- Dizin değişiklik izleyici ---
 static HANDLE       g_watchStopEvent = nullptr;  // manuel-reset event; set edilince thread durur
 static std::thread  g_watchThread;
 static std::wstring g_watchDirPath;
 
-// --- Thumbnail decode cancel ---
-static std::atomic<uint64_t>                           g_thumbCancel{0};
-
 // --- Tile fetch cancel ---
 static std::atomic<uint64_t>                           g_tileCancel{0};
 
 // --- İleriye bildirimler ---
 static void EnqueueLocationPrefetch(double lat, double lon);
+static void PostThumbFromPixels(HWND hwnd, const DecodeResult& result);
 
 // --- Decode yardımcıları ---
 
@@ -258,7 +281,7 @@ static std::wstring LookupLocationFromCache(double lat, double lon)
 
 // COM zaten başlatılmış olmalı. result->path önceden doldurulmuş olmalı.
 // fetchLocation=false → Nominatim atlanır (StartDecode'da ayrı aşamada yapılır).
-static void DoDecodeToResult(DecodeResult* result, bool fetchLocation = true)
+static void DoDecodeToResult(DecodeResult* result, bool fetchLocation = true, int maxThreads = 0)
 {
     const std::wstring& path = result->path;
 
@@ -275,7 +298,7 @@ static void DoDecodeToResult(DecodeResult* result, bool fetchLocation = true)
 
     // Decode (tüm format desteği ImageDecoder'da)
     DecodeOutput decoded;
-    bool decodeOk   = DecodeImage(path, decoded);
+    bool decodeOk   = DecodeImage(path, decoded, maxThreads);
     bool hasContent = decodeOk && (!decoded.pixels.empty() || !decoded.frames.empty());
 
     if (hasContent)
@@ -393,6 +416,7 @@ static void StartDecode(HWND hwnd, const std::wstring& path)
             }
         }
 
+        bool heicWithoutPreview = false;
         // ── Aşama 1b: HEIC gömülü thumbnail (~5-20ms, cache miss fallback) ────────
         {
             auto dot2 = path.rfind(L'.');
@@ -414,6 +438,7 @@ static void StartDecode(HWND hwnd, const std::wstring& path)
                     else
                     {
                         delete prev;
+                        heicWithoutPreview = true;
                     }
                 }
             }
@@ -424,7 +449,19 @@ static void StartDecode(HWND hwnd, const std::wstring& path)
         result->path       = path;
         result->generation = gen;
 
+        g_mainDecodeSlots.acquire();
+        if (g_decodeGeneration.load() != gen)
+        {
+            g_mainDecodeSlots.release();
+            delete result;
+            CoUninitialize();
+            return;
+        }
         DoDecodeToResult(result, /*fetchLocation=*/false);
+        g_mainDecodeSlots.release();
+
+        // Must be posted before WM_DECODE_DONE, which queues every thumbnail still missing.
+        if (heicWithoutPreview) PostThumbFromPixels(hwnd, *result);
 
         // GPS koordinatlarını Aşama 3 için kopyala (result UI thread'ine devrediliyor)
         const bool   hasGps = result->info.hasGpsDecimal;
@@ -451,81 +488,32 @@ static void StartDecode(HWND hwnd, const std::wstring& path)
     });
 }
 
-// Prefetch: arka planda decode edip cache'e ekler, mesaj göndermez.
-// cancelToken yerine g_prefetchDesired seti kullanılır: decode bitince path
-// hâlâ isteniyorsa cache'e eklenir, değilse sonuç atılır (thread waste az).
-static void StartPrefetch(const std::wstring& path)
+static void CacheDecodeResult(DecodeResult* result)
 {
-    if (path.empty()) return;
-
-    // Zaten cache'de var mı?
+    std::unordered_set<std::wstring> desired;
+    {
+        std::lock_guard<std::mutex> lk(g_bg.mutex);
+        desired = g_bg.desired;
+    }
+    DecodeResult* evicted = nullptr;
     {
         std::lock_guard<std::mutex> lock(g_cacheMutex);
-        if (g_decodeCache.count(path)) return;
-    }
-
-    std::thread([path]()
-    {
-        CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-
-        // HEIC/HEIF: libheif fallback'te yazılım H.265 decode CPU yoğun olduğundan
-        // ayrı throttle uygula; WIC path aktifse bu overhead ihmal edilebilir düzeyde
-        std::wstring prefExt;
+        if (g_decodeCache.count(result->path))
+            evicted = result;
+        else
         {
-            auto dot = path.rfind(L'.');
-            if (dot != std::wstring::npos)
-            {
-                prefExt = path.substr(dot + 1);
-                for (auto& c : prefExt) c = towupper(c);
-            }
-        }
-        const bool isHeicPrefetch = (prefExt == L"HEIC" || prefExt == L"HEIF");
-
-        if (isHeicPrefetch) g_heicPrefetchSemaphore.acquire();
-        g_prefetchSemaphore.acquire();   // CPU thrash önlemi: max 4 eş zamanlı decode
-
-        auto* result = new DecodeResult();
-        result->path = path;
-
-        DoDecodeToResult(result, /*fetchLocation=*/false);
-
-        g_prefetchSemaphore.release();
-        if (isHeicPrefetch) g_heicPrefetchSemaphore.release();
-
-        CoUninitialize();
-
-        // Decode bitti — hâlâ isteniyor mu?
-        {
-            std::lock_guard<std::mutex> lk(g_prefetchDesiredMutex);
-            if (!g_prefetchDesired.count(path))
-            {
-                delete result;   // artık istenmiyor, at
-                return;
-            }
-        }
-
-        // Cache'e ekle
-        const bool   hasGps = result->info.hasGpsDecimal;
-        const double gpsLat = result->info.gpsLatDecimal;
-        const double gpsLon = result->info.gpsLonDecimal;
-        {
-            std::lock_guard<std::mutex> lock(g_cacheMutex);
-            // Cache doluysa en eski girdiyi at
             if (g_decodeCache.size() >= kCacheMaxSize)
             {
-                auto it = g_decodeCache.begin();
-                delete it->second;
+                auto it = std::find_if(g_decodeCache.begin(), g_decodeCache.end(),
+                    [&](const auto& e) { return !desired.count(e.first); });
+                if (it == g_decodeCache.end()) it = g_decodeCache.begin();
+                evicted = it->second;
                 g_decodeCache.erase(it);
             }
-            // Race: aynı path başka bir thread tarafından eklendi mi?
-            if (!g_decodeCache.count(path))
-                g_decodeCache[path] = result;
-            else
-                delete result;
+            g_decodeCache[result->path] = result;
         }
-        // GPS varsa location prefetch queue'ya ekle
-        if (hasGps) EnqueueLocationPrefetch(gpsLat, gpsLon);
-    }).detach();
+    }
+    delete evicted;
 }
 
 // --- Yardımcılar ---
@@ -823,36 +811,55 @@ static void ApplyDecodeResult(HWND hwnd, DecodeResult* result)
     InvalidateRect(hwnd, nullptr, FALSE);
 }
 
-// Mevcut konumun ±kPrefetchRange komşularını prefetch eder.
-// Yakından uzağa öncelik: +1,-1,+2,-2,... sırası ile thread başlatılır.
-// Semafor(4) sayesinde yakın komşular CPU slotunu önce alır.
+static bool IsHeicPath(const std::wstring& path)
+{
+    const auto dot = path.rfind(L'.');
+    if (dot == std::wstring::npos) return false;
+    const wchar_t* ext = path.c_str() + dot;
+    return _wcsicmp(ext, L".heic") == 0 || _wcsicmp(ext, L".heif") == 0;
+}
+
 static void TriggerPrefetch()
 {
     if (!g_navigator || g_navigator->empty()) return;
 
-    std::unordered_set<std::wstring> newDesired;
-    std::vector<std::wstring>        ordered;   // yakından uzağa öncelik sırası
-
-    for (int d = 1; d <= kPrefetchRange; ++d)
+    static int  lastIndex = -1;
+    static int  direction = 1;
+    static bool browsing  = false;
+    const int   index     = g_navigator->index();
+    if (lastIndex >= 0 && index != lastIndex)
     {
-        for (int sign : {+1, -1})
+        browsing  = true;
+        direction = index > lastIndex ? 1 : -1;
+    }
+    lastIndex = index;
+
+    std::vector<std::wstring> wanted;
+    const int range = browsing ? kPrefetchRange : 1;
+    for (int d = 1; d <= range; ++d)
+        for (int sign : { direction, -direction })
         {
-            const std::wstring p = g_navigator->peek_at_linear(d * sign);
-            if (!p.empty() && !newDesired.count(p))
-            {
-                newDesired.insert(p);
-                ordered.push_back(p);
-            }
+            const std::wstring& p = g_navigator->peek_at_linear(d * sign);
+            if (!p.empty()) wanted.push_back(p);
         }
-    }
 
+    std::vector<std::wstring> missing;
     {
-        std::lock_guard<std::mutex> lk(g_prefetchDesiredMutex);
-        g_prefetchDesired = newDesired;
+        std::lock_guard<std::mutex> lock(g_cacheMutex);
+        for (const auto& p : wanted)
+            if (!g_decodeCache.count(p)) missing.push_back(p);
     }
-
-    for (const auto& p : ordered)
-        StartPrefetch(p);
+    {
+        std::lock_guard<std::mutex> lk(g_bg.mutex);
+        g_bg.desired = { wanted.begin(), wanted.end() };
+        std::erase_if(g_bg.jobs, [](const BgJob& j) { return j.kind == BgKind::Full; });
+        for (auto it = missing.rbegin(); it != missing.rend(); ++it)
+            g_bg.jobs.push_front({ BgKind::Full, *it });
+        const auto now = std::chrono::steady_clock::now();
+        g_bg.thumbsFirst = !browsing;
+        g_bg.heavyAfter = browsing ? now : now + kHeavyOpenDelay;
+    }
+    g_bg.cv.notify_one();
 }
 
 // --- Thumbnail decode yardımcıları ---
@@ -863,39 +870,131 @@ struct ThumbResult
     std::vector<uint8_t> pixels;  // BGRA pre-mul, ölçeklenmiş
     UINT                 width  = 0;
     UINT                 height = 0;
-    uint64_t             cancelToken = 0;
 };
 
-static void StartThumbDecode(HWND hwnd, const std::wstring& path, uint64_t cancelToken)
+static void PostThumb(HWND hwnd, ThumbResult* result)
 {
-    if (path.empty()) return;
+    if (!PostMessage(hwnd, WM_THUMB_DONE, 0, reinterpret_cast<LPARAM>(result)))
+        delete result;
+}
 
-    std::thread([hwnd, path, cancelToken]()
+static void PostThumbFromPixels(HWND hwnd, const DecodeResult& result)
+{
+    auto* thumb = new ThumbResult();
+    thumb->path = result.path;
+    if (ScaleToThumbnail(result.pixels, result.width, result.height,
+                         static_cast<UINT>(StripLayout::ThumbH),
+                         thumb->pixels, thumb->width, thumb->height))
+        PostThumb(hwnd, thumb);
+    else
+        delete thumb;
+}
+
+static void RunFullJob(HWND hwnd, const std::wstring& path)
+{
     {
-        if (g_thumbCancel.load() != cancelToken) return;
+        std::lock_guard<std::mutex> lock(g_cacheMutex);
+        if (g_decodeCache.count(path)) return;
+    }
+    auto* result = new DecodeResult();
+    result->path = path;
+    DoDecodeToResult(result, /*fetchLocation=*/false, /*maxThreads=*/1);
 
-        CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    bool thumbPending = false;
+    {
+        std::lock_guard<std::mutex> lk(g_bg.mutex);
+        if (g_bg.stop) return;   // process is exiting; other globals may already be gone
+        if (!g_bg.desired.count(path)) { delete result; return; }
+        thumbPending = std::erase_if(g_bg.jobs, [&](const BgJob& j)
+            { return j.kind == BgKind::HeicThumb && j.path == path; }) > 0;
+    }
+    if (thumbPending) PostThumbFromPixels(hwnd, *result);
 
-        constexpr UINT kTargetH = static_cast<UINT>(StripLayout::ThumbH);
-        std::vector<uint8_t> pixels;
-        UINT outW = 0, outH = 0;
-        bool ok = DecodeImageForThumbnail(path, kTargetH, pixels, outW, outH);
+    const bool   hasGps = result->info.hasGpsDecimal;
+    const double gpsLat = result->info.gpsLatDecimal;
+    const double gpsLon = result->info.gpsLonDecimal;
+    CacheDecodeResult(result);
+    if (hasGps) EnqueueLocationPrefetch(gpsLat, gpsLon);
+}
 
-        CoUninitialize();
+static void RunThumbJob(HWND hwnd, const BgJob& job)
+{
+    auto* thumb = new ThumbResult();
+    thumb->path = job.path;
+    const bool heic = IsHeicPath(job.path);
+    if (DecodeImageForThumbnail(job.path, static_cast<UINT>(StripLayout::ThumbH),
+                                thumb->pixels, thumb->width, thumb->height,
+                                /*maxThreads=*/1, /*allowFullHeicDecode=*/job.kind == BgKind::HeicThumb)
+        && !thumb->pixels.empty())
+    {
+        PostThumb(hwnd, thumb);
+        return;
+    }
+    delete thumb;
+    if (!heic || job.kind == BgKind::HeicThumb) return;
 
-        // END token kontrolü kaldırıldı: HEIC gibi yavaş formatlarda navigasyon
-        // sırasında g_thumbCancel değişir ve sonuç atılır; filmstrip kalıcı siyah kalır.
-        // Sonuç her zaman iletilir — WM_THUMB_DONE tarafında LRU cache sınırlar.
-        if (!ok || pixels.empty()) return;
+    {
+        std::lock_guard<std::mutex> lock(g_cacheMutex);
+        auto it = g_decodeCache.find(job.path);
+        if (it != g_decodeCache.end())
+        {
+            PostThumbFromPixels(hwnd, *it->second);
+            return;
+        }
+    }
+    std::lock_guard<std::mutex> lk(g_bg.mutex);
+    if (!g_bg.stop) g_bg.jobs.push_back({ BgKind::HeicThumb, job.path });
+}
 
-        auto* result        = new ThumbResult();
-        result->path        = path;
-        result->pixels      = std::move(pixels);
-        result->width       = outW;
-        result->height      = outH;
-        result->cancelToken = cancelToken;
-
-        PostMessage(hwnd, WM_THUMB_DONE, 0, reinterpret_cast<LPARAM>(result));
+// Windows' HEIC decoder uses its own normal-priority threads: only spacing jobs out limits the load.
+static void StartBackgroundWorker(HWND hwnd)
+{
+    std::thread([hwnd]()
+    {
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        LowerWorkerPriority();
+        for (;;)
+        {
+            BgJob job;
+            bool  heavy = false;
+            {
+                std::unique_lock<std::mutex> lk(g_bg.mutex);
+                for (;;)
+                {
+                    if (g_bg.stop) return;
+                    const bool heavyReady = std::chrono::steady_clock::now() >= g_bg.heavyAfter;
+                    auto isHeavy = [](const BgJob& j)
+                        { return j.kind == BgKind::HeicThumb || (j.kind == BgKind::Full && IsHeicPath(j.path)); };
+                    auto it = g_bg.jobs.end();
+                    if (g_bg.thumbsFirst)
+                        it = std::find_if(g_bg.jobs.begin(), g_bg.jobs.end(),
+                            [](const BgJob& j) { return j.kind == BgKind::Thumb; });
+                    if (it == g_bg.jobs.end())
+                        it = std::find_if(g_bg.jobs.begin(), g_bg.jobs.end(),
+                            [&](const BgJob& j) { return heavyReady || !isHeavy(j); });
+                    if (it != g_bg.jobs.end())
+                    {
+                        heavy = isHeavy(*it);
+                        job   = std::move(*it);
+                        g_bg.jobs.erase(it);
+                        break;
+                    }
+                    if (g_bg.jobs.empty()) g_bg.cv.wait(lk);
+                    else                   g_bg.cv.wait_until(lk, g_bg.heavyAfter);
+                }
+            }
+            const auto start = std::chrono::steady_clock::now();
+            if (job.kind == BgKind::Full) RunFullJob(hwnd, job.path);
+            else                          RunThumbJob(hwnd, job);
+            if (heavy)
+            {
+                const auto end = std::chrono::steady_clock::now();
+                const auto gap = (std::max)(end - start,
+                    std::chrono::steady_clock::duration(kHeavyMinGap));
+                std::lock_guard<std::mutex> lk(g_bg.mutex);
+                g_bg.heavyAfter = end + gap;
+            }
+        }
     }).detach();
 }
 
@@ -1241,18 +1340,25 @@ static void UpdateStripSlots(HWND hwnd)
     g_renderer->SetStripSlots(paths, kHalf);
 }
 
-// Mevcut strip slot'ları için thumbnail decode'larını başlatır (önbellekte yoksa)
 static void TriggerThumbFetches(HWND hwnd)
 {
     if (!g_renderer || !g_navigator || g_navigator->empty()) return;
-    uint64_t token = g_thumbCancel.load();
-    int kHalf = ComputeStripHalfCount(hwnd);
-    for (int i = -kHalf; i <= kHalf; ++i)
+    std::vector<std::wstring> missing;
+    auto fetch = [&](int i)
     {
         const std::wstring& path = g_navigator->peek_at_linear(i);
-        if (!path.empty() && !g_renderer->HasThumbnail(path))
-            StartThumbDecode(hwnd, path, token);
+        if (!path.empty() && !g_renderer->HasThumbnail(path)) missing.push_back(path);
+    };
+    const int kHalf = ComputeStripHalfCount(hwnd);
+    fetch(0);
+    for (int d = 1; d <= kHalf; ++d) { fetch(d); fetch(-d); }
+
+    {
+        std::lock_guard<std::mutex> lk(g_bg.mutex);
+        std::erase_if(g_bg.jobs, [](const BgJob& j) { return j.kind != BgKind::Full; });
+        for (auto& p : missing) g_bg.jobs.push_back({ BgKind::Thumb, std::move(p) });
     }
+    g_bg.cv.notify_one();
 }
 
 // --- Yardımcı: ViewState'in UI alanlarını koruyarak navigasyon ---
@@ -1266,8 +1372,20 @@ static void NavigateTo(HWND hwnd, const std::wstring& path)
     KillTimer(hwnd, kEditMoreFadeTimerID);
     if (g_renderer) g_renderer->ClearAnimation();
     UpdateWindowTitle(hwnd, path);
-    ++g_thumbCancel;  // Eski thumbnail decode thread'lerini iptal et
+    { std::lock_guard<std::mutex> lk(g_bg.mutex); g_bg.jobs.clear(); }
     ++g_tileCancel;   // Eski tile fetch thread'lerini iptal et
+
+    if (!g_edit.isDirty && !g_edit.pixels.empty() && g_edit.filePath != path
+        && GetFileAttributesW(g_edit.filePath.c_str()) != INVALID_FILE_ATTRIBUTES)
+    {
+        auto* left   = new DecodeResult();
+        left->path   = g_edit.filePath;
+        left->pixels = std::move(g_edit.pixels);
+        left->width  = g_edit.width;
+        left->height = g_edit.height;
+        left->info   = g_imageInfo;
+        CacheDecodeResult(left);
+    }
 
     // Edit durumunu temizle — navigasyonda kaydedilmemiş değişiklikler atılır
     g_edit.isDirty             = false;
@@ -1375,7 +1493,6 @@ static void NavigateTo(HWND hwnd, const std::wstring& path)
     // Cache miss — normal decode başlat; strip slot'larını hemen güncelle
     ResetIndexIdleTimer(hwnd);
     UpdateStripSlots(hwnd);
-    TriggerThumbFetches(hwnd);
     StartDecode(hwnd, path);
     // Filmstrip thumbnail varsa geçici önizleme olarak göster — tam decode gelince değişir.
     // HEIC istisnası kaldırıldı: gömülü thumbnail'i olmayan eski Lumina-düzenli HEIC'lerde
@@ -2135,6 +2252,7 @@ static void DoDiscard(HWND hwnd)
 {
     if (!g_edit.isDirty) return;
     g_edit.isDirty         = false;
+    g_edit.pixels.clear();   // still the edited pixels; must not reach the decode cache
     g_viewState.editDirty  = false;
     g_viewState.saveBarAlpha = 0.0f;
     KillTimer(hwnd, kSaveBarFadeTimerID);
@@ -2646,7 +2764,6 @@ static void Timer_DirChange(HWND hwnd)
             }
             else
             {
-                ++g_thumbCancel;
                 UpdateStripSlots(hwnd);
                 TriggerThumbFetches(hwnd);
                 InvalidateRect(hwnd, nullptr, FALSE);
@@ -4533,8 +4650,8 @@ static LRESULT On_WM_DESTROY(HWND hwnd)
 {
     SaveWindowPlacement(hwnd);
     ++g_decodeGeneration;
-    { std::lock_guard<std::mutex> lk(g_prefetchDesiredMutex); g_prefetchDesired.clear(); }
-    ++g_thumbCancel;
+    { std::lock_guard<std::mutex> lk(g_bg.mutex); g_bg.stop = true; g_bg.jobs.clear(); g_bg.desired.clear(); }
+    g_bg.cv.notify_all();
     ++g_tileCancel;
     if (g_decodeThread.joinable())
         g_decodeThread.detach();
@@ -4755,12 +4872,10 @@ int WINAPI WinMain(
             g_viewState.imageTotal = g_navigator->total();
         }
 
+        StartBackgroundWorker(hwnd);
         StartDecode(hwnd, filePath);
 
-        // Thumbnail decode'larını ana decode ile paralel başlat
-        // (WM_DECODE_DONE beklenmez — her ikisi de eş zamanlı çalışır)
         UpdateStripSlots(hwnd);
-        TriggerThumbFetches(hwnd);
 
         // Dizin değişikliklerini izle (eklenen/silinen resimler → filmstrip güncellenir)
         if (!g_navigator->directory().empty())

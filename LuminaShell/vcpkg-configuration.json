@@ -1,3 +1,4 @@
 {
-  "overlay-triplets": ["../triplets"]
+  "overlay-triplets": ["../triplets"],
+  "overlay-ports": ["../ports"]
 }

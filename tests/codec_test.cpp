@@ -4,6 +4,7 @@
 #include <wincodecsdk.h>
 #include <algorithm>
 #include <cmath>
+#include <thread>
 #include "check.h"
 #include "ImageDecoder.h"
 #include <webp/demux.h>
@@ -116,7 +117,7 @@ static void CheckOrientations(std::initializer_list<int> list)
     }
 }
 TEST("EXIF orientations 1-4, 6 and 8 come out upright") { CheckOrientations({ 1, 2, 3, 4, 6, 8 }); }
-KNOWN_BUG("EXIF orientations 5 and 7 come out upright") { CheckOrientations({ 5, 7 }); }
+TEST("EXIF orientations 5 and 7 come out upright") { CheckOrientations({ 5, 7 }); }
 TEST("empty, missing, truncated and mislabelled files fail cleanly")
 {
     auto d = NewTempDir();
@@ -211,7 +212,7 @@ TEST("a read-only original survives a failed save")
         SetFileAttributesW(p.c_str(), FILE_ATTRIBUTE_NORMAL);
     }
 }
-KNOWN_BUG("saving a PNG over itself writes a temp file first instead of truncating the original")
+TEST("saving a PNG over itself writes a temp file first instead of truncating the original")
 {
     auto d = NewTempDir();
     WriteImage(d + L"\\a.png", GUID_ContainerFormatPng, 2, 1, { { 10, 20 } });
@@ -230,21 +231,118 @@ KNOWN_BUG("an animated GIF decodes as animation")
     REQUIRE(DecodeImage(p, out, 0));
     CHECK(out.frames.size() == 2);
 }
-KNOWN_BUG("saving an edited GIF still produces a GIF")
+TEST("saving an edited GIF still produces a GIF")
 {
     auto p = NewTempDir() + L"\\a.gif";
     auto px = Bgra({ 10, 20 });
     REQUIRE(SaveImage(p, L"GIF", px.data(), 2, 1, p, SaveOptions{}));
     CHECK(ReadAll(p).substr(0, 3) == "GIF");
 }
-KNOWN_BUG("saving an edited multi-page TIFF keeps the other pages")
+TEST("a multi-page TIFF is not overwritten by its edited first page")
 {
     auto p = NewTempDir() + L"\\a.tif";
     WriteImage(p, GUID_ContainerFormatTiff, 2, 1, { { 0, 255 }, { 255, 0 } });
     REQUIRE(FrameCount(p) == 2);
     auto px = Bgra({ 10, 20 });
-    REQUIRE(SaveImage(p, L"TIFF", px.data(), 2, 1, p, SaveOptions{}));
+    const auto before = ReadAll(p);
+    CHECK(!CanOverwriteImage(p, L"TIFF"));
+    CHECK(!SaveImage(p, L"TIFF", px.data(), 2, 1, p, SaveOptions{}));
     CHECK(FrameCount(p) == 2);
+    CHECK(ReadAll(p) == before);
+    CHECK(!Exists(p + L".lumtmp"));
+}
+TEST("an animated GIF is not overwritten, a copy of its first frame is fine")
+{
+    auto d = NewTempDir();
+    auto p = d + L"\\a.gif";
+    WriteImage(p, GUID_ContainerFormatGif, 2, 1, { { 0, 255 }, { 255, 0 } });
+    const auto before = ReadAll(p);
+    auto px = Bgra({ 10, 20 });
+    CHECK(!CanOverwriteImage(p, L"GIF"));
+    CHECK(!SaveImage(p, L"GIF", px.data(), 2, 1, p, SaveOptions{}));
+    CHECK(SaveImage(d + L"\\copy.png", L"PNG", px.data(), 2, 1, p, SaveOptions{}));
+    CHECK(ReadAll(p) == before);
+}
+TEST("single images can be saved in place, icons cannot")
+{
+    auto d = NewTempDir();
+    WriteImage(d + L"\\a.gif", GUID_ContainerFormatGif, 2, 1, { { 0, 255 } });
+    WriteImage(d + L"\\a.tif", GUID_ContainerFormatTiff, 2, 1, { { 0, 255 } }, 6, "TestCam");
+    WriteText(d + L"\\a.ico", "icon");
+    CHECK(CanOverwriteImage(d + L"\\a.gif", L"GIF"));
+    CHECK(CanOverwriteImage(d + L"\\a.tif", L"TIF"));
+    CHECK(CanOverwriteImage(d + L"\\gone.jpg", L"JPEG"));
+    CHECK(!CanOverwriteImage(d + L"\\a.ico", L"ICO"));
+    auto px = Bgra({ 10, 20 });
+    CHECK(!SaveImage(d + L"\\a.ico", L"ICO", px.data(), 2, 1, d + L"\\a.ico", SaveOptions{}));
+    CHECK(ReadAll(d + L"\\a.ico") == "icon");
+    REQUIRE(SaveImage(d + L"\\a.tif", L"TIF", px.data(), 2, 1, d + L"\\a.tif", SaveOptions{}));
+    DecodeOutput out;
+    REQUIRE(DecodeImage(d + L"\\a.tif", out, 0));
+    CHECK(out.width == 2 && out.height == 1 && Grey(out)[0] == 10);
+    CHECK(out.cameraMake == L"TestCam");
+}
+TEST("a saved GIF keeps its colours and transparency")
+{
+    auto p = NewTempDir() + L"\\a.gif";
+    std::vector<uint8_t> px;
+    for (int i = 0; i < 200; ++i) { px.push_back(uint8_t(i)); px.push_back(uint8_t(255 - i)); px.push_back(uint8_t(i / 2)); px.push_back(255); }
+    for (int i = 0; i < 4; ++i) px[7 * 4 + i] = 0;
+    REQUIRE(SaveImage(p, L"GIF", px.data(), 20, 10, p, SaveOptions{}));
+    DecodeOutput out;
+    REQUIRE(DecodeImage(p, out, 0));
+    REQUIRE(out.pixels.size() == px.size());
+    int worst = 0;
+    for (size_t i = 0; i < px.size(); ++i) worst = (std::max)(worst, abs(int(px[i]) - int(out.pixels[i])));
+    CHECK(worst == 0);
+    CHECK(out.pixels[7 * 4 + 3] == 0);
+}
+TEST("a GIF with more than 256 colours stays close and keeps transparency")
+{
+    auto p = NewTempDir() + L"\\a.gif";
+    std::vector<uint8_t> px;
+    for (int y = 0; y < 64; ++y) for (int x = 0; x < 64; ++x) { px.push_back(uint8_t(x * 4)); px.push_back(uint8_t(y * 4)); px.push_back(90); px.push_back(255); }
+    for (int i = 0; i < 4 * 64; ++i) px[i] = 0;
+    REQUIRE(SaveImage(p, L"GIF", px.data(), 64, 64, p, SaveOptions{}));
+    DecodeOutput out;
+    REQUIRE(DecodeImage(p, out, 0));
+    REQUIRE(out.pixels.size() == px.size());
+    double sum = 0;
+    for (size_t i = 0; i < px.size(); ++i) sum += abs(int(px[i]) - int(out.pixels[i]));
+    CHECK(sum / px.size() < 8);
+    CHECK(out.pixels[3] == 0 && out.pixels[65 * 4 + 3] == 255);
+}
+TEST("a save waits for another reader of the file instead of failing")
+{
+    auto p = NewTempDir() + L"\\a.png";
+    WriteImage(p, GUID_ContainerFormatPng, 2, 1, { { 10, 20 } });
+    HANDLE reader = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    std::thread t([&] { Sleep(400); CloseHandle(reader); });
+    auto px = Bgra({ 30 });
+    CHECK(SaveImage(p, L"PNG", px.data(), 1, 1, p, SaveOptions{}));
+    t.join();
+    DecodeOutput out;
+    REQUIRE(DecodeImage(p, out, 0));
+    CHECK(out.width == 1);
+}
+TEST("a hidden file stays hidden and keeps its creation date after a save")
+{
+    for (auto f : { L"JPEG", L"PNG", L"BMP" })
+    {
+        auto p = NewTempDir() + L"\\x";
+        WriteText(p, "old");
+        HANDLE h = CreateFileW(p.c_str(), FILE_WRITE_ATTRIBUTES, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        FILETIME made{ 0, 0x01D00000 };
+        SetFileTime(h, &made, nullptr, nullptr);
+        CloseHandle(h);
+        SetFileAttributesW(p.c_str(), FILE_ATTRIBUTE_HIDDEN);
+        auto px = Bgra({ 1 });
+        CHECK(SaveImage(p, f, px.data(), 1, 1, p, SaveOptions{}));
+        WIN32_FILE_ATTRIBUTE_DATA a{};
+        GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &a);
+        CHECK(a.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN);
+        CHECK(a.ftCreationTime.dwHighDateTime == made.dwHighDateTime);
+    }
 }
 
 int main()

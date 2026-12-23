@@ -592,10 +592,10 @@ static WICBitmapTransformOptions ExifOrientationToTransform(UINT16 o)
     case 3: return WICBitmapTransformRotate180;
     case 4: return WICBitmapTransformFlipVertical;
     case 5: return static_cast<WICBitmapTransformOptions>(
-                WICBitmapTransformRotate90 | WICBitmapTransformFlipHorizontal);
+                WICBitmapTransformRotate270 | WICBitmapTransformFlipHorizontal);
     case 6: return WICBitmapTransformRotate90;
     case 7: return static_cast<WICBitmapTransformOptions>(
-                WICBitmapTransformRotate270 | WICBitmapTransformFlipHorizontal);
+                WICBitmapTransformRotate90 | WICBitmapTransformFlipHorizontal);
     case 8: return WICBitmapTransformRotate270;
     default: return WICBitmapTransformRotate0;
     }
@@ -2547,10 +2547,74 @@ static void ApplyExifToWicFrame(IWICBitmapFrameEncode* frame, const std::vector<
     qw->Release();
 }
 
-// WIC encoder: JPEG, PNG, BMP, TIFF
+static bool WriteGifPixels(IWICImagingFactory* wic, IWICBitmapFrameEncode* frame,
+                           const uint8_t* bgraStraight, UINT width, UINT height)
+{
+    std::vector<uint32_t> px(static_cast<size_t>(width) * height);
+    memcpy(px.data(), bgraStraight, px.size() * 4);
+    for (auto& c : px) c = (c >> 24) < 128 ? 0u : c | 0xFF000000u;
+    std::vector<WICColor> used(px.begin(), px.end());
+    std::sort(used.begin(), used.end());
+    used.erase(std::unique(used.begin(), used.end()), used.end());
+    const bool hasAlpha = used.front() == 0;
+
+    IWICBitmap*          bmp  = nullptr;
+    IWICPalette*         pal  = nullptr;
+    IWICFormatConverter* conv = nullptr;
+    HRESULT hr = wic->CreateBitmapFromMemory(width, height, GUID_WICPixelFormat32bppBGRA, width * 4,
+                                             width * height * 4, reinterpret_cast<BYTE*>(px.data()), &bmp);
+    if (SUCCEEDED(hr)) hr = wic->CreatePalette(&pal);
+    const bool exact = used.size() <= 256;
+    if (SUCCEEDED(hr)) hr = exact ? pal->InitializeCustom(used.data(), static_cast<UINT>(used.size()))
+                                  : pal->InitializeFromBitmap(bmp, 256, hasAlpha);
+    if (SUCCEEDED(hr) && !exact) hr = wic->CreateFormatConverter(&conv);
+    if (SUCCEEDED(hr) && !exact) hr = conv->Initialize(bmp, GUID_WICPixelFormat8bppIndexed, WICBitmapDitherTypeErrorDiffusion,
+                                             pal, 50.0, WICBitmapPaletteTypeCustom);
+    WICPixelFormatGUID pixFmt = GUID_WICPixelFormat8bppIndexed;
+    if (SUCCEEDED(hr)) hr = frame->SetPixelFormat(&pixFmt);
+    if (SUCCEEDED(hr)) hr = frame->SetPalette(pal);
+    if (SUCCEEDED(hr) && hasAlpha)
+    {
+        // The encoder does not mark the palette's transparent entry on its own
+        WICColor colors[256] = {};
+        UINT count = 0;
+        pal->GetColors(256, colors, &count);
+        IWICMetadataQueryWriter* qWr = nullptr;
+        hr = frame->GetMetadataQueryWriter(&qWr);
+        for (UINT i = 0; SUCCEEDED(hr) && i < count; ++i)
+        {
+            if (colors[i] >> 24) continue;
+            PROPVARIANT pv;
+            PropVariantInit(&pv);
+            pv.vt      = VT_BOOL;
+            pv.boolVal = VARIANT_TRUE;
+            hr = qWr->SetMetadataByName(L"/grctlext/TransparencyFlag", &pv);
+            pv.vt   = VT_UI1;
+            pv.bVal = static_cast<UCHAR>(i);
+            if (SUCCEEDED(hr)) hr = qWr->SetMetadataByName(L"/grctlext/TransparentColorIndex", &pv);
+            break;
+        }
+        if (qWr) qWr->Release();
+    }
+    if (SUCCEEDED(hr) && exact)
+    {
+        // WIC's converter picks approximate entries even when the palette holds the exact colour
+        std::vector<uint8_t> idx(px.size());
+        for (size_t i = 0; i < px.size(); ++i)
+            idx[i] = static_cast<uint8_t>(std::lower_bound(used.begin(), used.end(), px[i]) - used.begin());
+        hr = frame->WritePixels(height, width, static_cast<UINT>(idx.size()), idx.data());
+    }
+    else if (SUCCEEDED(hr)) hr = frame->WriteSource(conv, nullptr);
+
+    if (conv) conv->Release();
+    if (pal)  pal->Release();
+    if (bmp)  bmp->Release();
+    return SUCCEEDED(hr);
+}
+
+// WIC encoder: JPEG, PNG, BMP, TIFF, GIF
 // sourcePath: dolu ise kaynak dosyanın EXIF/metadata blokları kopyalanır ve
 //             Orientation etiketi 1 (normal) olarak sıfırlanır (pikseller zaten döndürülmüş).
-// Aynı yola yazarken temp dosya kullanılır (dosya kilidi önleme).
 static bool SaveImageWIC(const std::wstring& path, const GUID& fmt,
                           const uint8_t* bgraStraight, UINT width, UINT height,
                           const std::wstring& sourcePath = L"", int jpegQuality = 0,
@@ -2563,13 +2627,7 @@ static bool SaveImageWIC(const std::wstring& path, const GUID& fmt,
 
     bool isJpeg = (fmt == GUID_ContainerFormatJpeg);
     bool isTiff = (fmt == GUID_ContainerFormatTiff);
-
-    // Aynı yola yazıyorsak (overwrite) temp dosya kullan:
-    // kaynak decoder dosyayı kilitler; write stream aynı yolu açamaz.
-    // WICDecodeMetadataCacheOnLoad bellekte tutulur ama COM objesi dosyayı bırakmaz.
-    bool useTemp = (!sourcePath.empty() && (isJpeg || isTiff) &&
-                    _wcsicmp(path.c_str(), sourcePath.c_str()) == 0);
-    std::wstring writePath = useTemp ? (path + L".lumtmp") : path;
+    bool isGif  = (fmt == GUID_ContainerFormatGif);
 
     IWICBitmapDecoder*   srcDecoder  = nullptr;
     IWICBitmapFrameDecode* srcFrame  = nullptr;
@@ -2590,7 +2648,7 @@ static bool SaveImageWIC(const std::wstring& path, const GUID& fmt,
     IWICStream* stream = nullptr;
     HRESULT hr = wic->CreateStream(&stream);
     if (FAILED(hr)) goto cleanup_early;
-    hr = stream->InitializeFromFilename(writePath.c_str(), GENERIC_WRITE);
+    hr = stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE);
     if (FAILED(hr)) { stream->Release(); stream = nullptr; goto cleanup_early; }
 
     {
@@ -2649,7 +2707,9 @@ static bool SaveImageWIC(const std::wstring& path, const GUID& fmt,
         }
 
         bool ok = false;
-        if (isJpeg) {
+        if (isGif) {
+            ok = WriteGifPixels(wic, frame, bgraStraight, width, height);
+        } else if (isJpeg) {
             std::vector<uint8_t> bgr(static_cast<size_t>(width) * height * 3);
             for (UINT i = 0; i < width * height; ++i) {
                 bgr[i * 3 + 0] = bgraStraight[i * 4 + 0];
@@ -2672,13 +2732,6 @@ static bool SaveImageWIC(const std::wstring& path, const GUID& fmt,
         if (srcFrame) srcFrame->Release();
         if (srcDecoder) srcDecoder->Release();
         wic->Release();
-
-        // Temp dosyayı hedef yere taşı (kaynak decoder artık kapalı)
-        if (ok && useTemp)
-            ok = (MoveFileExW(writePath.c_str(), path.c_str(),
-                              MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0);
-        if (!ok && useTemp)
-            DeleteFileW(writePath.c_str());
         return ok;
     }
 
@@ -2687,7 +2740,6 @@ cleanup_early:
     if (srcFrame)  srcFrame->Release();
     if (srcDecoder) srcDecoder->Release();
     wic->Release();
-    if (useTemp) DeleteFileW(writePath.c_str());
     return false;
 }
 
@@ -3037,9 +3089,9 @@ static bool SaveImageAVIF(const std::wstring& path, const uint8_t* bgraStraight,
 
 // ─── Ana kayıt dispatcher ──────────────────────────────────────────────────────
 
-bool SaveImage(const std::wstring& path, const std::wstring& format,
-               const uint8_t* bgraPreMul, UINT width, UINT height,
-               const std::wstring& sourcePath, const SaveOptions& opts)
+static bool EncodeToFile(const std::wstring& path, const std::wstring& format,
+                         const uint8_t* bgraPreMul, UINT width, UINT height,
+                         const std::wstring& sourcePath, const SaveOptions& opts)
 {
     if (!bgraPreMul || width == 0 || height == 0) return false;
 
@@ -3115,6 +3167,72 @@ bool SaveImage(const std::wstring& path, const std::wstring& format,
     if (format == L"JXL")  return SaveImageJXL(path,  px, width, height, exif, opts.quality);
     if (format == L"AVIF") return SaveImageAVIF(path, px, width, height, exif, opts.quality);
 
-    // Bilinmeyen format → PNG olarak kaydet
-    return SaveImageWIC(path, GUID_ContainerFormatPng, px, width, height);
+    if (format == L"GIF")  return SaveImageWIC(path, GUID_ContainerFormatGif, px, width, height);
+
+    return false;
+}
+
+static bool ReplaceWithTemp(const std::wstring& tmp, const std::wstring& path)
+{
+    WIN32_FILE_ATTRIBUTE_DATA old{};
+    if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &old))
+    {
+        if (old.dwFileAttributes & FILE_ATTRIBUTE_READONLY) return false;
+        HANDLE hf = CreateFileW(tmp.c_str(), FILE_WRITE_ATTRIBUTES, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (hf != INVALID_HANDLE_VALUE)
+        {
+            SetFileTime(hf, &old.ftCreationTime, nullptr, nullptr);
+            CloseHandle(hf);
+        }
+        if (const DWORD keep = old.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM))
+            SetFileAttributesW(tmp.c_str(), keep);
+    }
+    // A prefetch or thumbnail decode may be holding the target open for a moment
+    for (int tries = 0; tries < 50; ++tries)
+    {
+        if (MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
+        const DWORD err = GetLastError();
+        if (err != ERROR_ACCESS_DENIED && err != ERROR_SHARING_VIOLATION) return false;
+        Sleep(100);
+    }
+    return false;
+}
+
+bool CanOverwriteImage(const std::wstring& path, const std::wstring& format)
+{
+    if (format == L"ICO") return false;
+
+    uint8_t sig[4] = {};
+    HANDLE hf = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            nullptr, OPEN_EXISTING, 0, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) return true;
+    DWORD got = 0;
+    ReadFile(hf, sig, 4, &got, nullptr);
+    CloseHandle(hf);
+    if (memcmp(sig, "GIF8", 4) != 0 && memcmp(sig, "II\x2a\0", 4) != 0 && memcmp(sig, "MM\0\x2a", 4) != 0)
+        return true;
+
+    UINT frames = 0;
+    IWICImagingFactory* wic = nullptr;
+    IWICBitmapDecoder*  dec = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)))
+        && SUCCEEDED(wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
+                                                    WICDecodeMetadataCacheOnDemand, &dec)))
+        dec->GetFrameCount(&frames);
+    if (dec) dec->Release();
+    if (wic) wic->Release();
+    return frames == 1;
+}
+
+bool SaveImage(const std::wstring& path, const std::wstring& format,
+               const uint8_t* bgraPreMul, UINT width, UINT height,
+               const std::wstring& sourcePath, const SaveOptions& opts)
+{
+    if (_wcsicmp(path.c_str(), sourcePath.c_str()) == 0 && !CanOverwriteImage(path, format)) return false;
+
+    const std::wstring tmp = path + L".lumtmp";
+    if (EncodeToFile(tmp, format, bgraPreMul, width, height, sourcePath, opts) && ReplaceWithTemp(tmp, path))
+        return true;
+    DeleteFileW(tmp.c_str());
+    return false;
 }

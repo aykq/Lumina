@@ -82,7 +82,7 @@ bool ExtractHEICEmbeddedPreview(const std::wstring& path,
                                  UINT& widthOut, UINT& heightOut);
 
 // Düzenlenmiş piksel buffer'ını dosyaya kaydeder (üzerine yazar).
-// format: DecodeOutput.format ile aynı — "JPEG", "PNG", "WebP", "HEIC", "JXL", "AVIF", "BMP", "TIFF"
+// format: DecodeOutput.format ile aynı — "JPEG", "PNG", "WebP", "HEIC", "JXL", "AVIF", "BMP", "TIFF", "GIF"
 // bgraPreMul: BGRA pre-multiplied pikseller, width × height × 4 byte
 // sourcePath: EXIF/metadata kopyalamak için kaynak dosya yolu; boşsa metadata kopyalanmaz.
 //   JPEG ve TIFF için orijinal metadata blokları kopyalanır, Orientation=1'e sıfırlanır.
@@ -98,3 +98,7 @@ bool SaveImage(const std::wstring& path, const std::wstring& format,
                const uint8_t* bgraPreMul, UINT width, UINT height,
                const std::wstring& sourcePath = L"",
                const SaveOptions& opts = SaveOptions{});
+
+// False when saving over the file would lose content (animated GIF, multi-page TIFF)
+// or the format has no encoder (ICO). The calling thread must have COM initialised.
+bool CanOverwriteImage(const std::wstring& path, const std::wstring& format);

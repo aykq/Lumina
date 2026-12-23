@@ -120,6 +120,7 @@ struct PreviewResult
     UINT     width      = 0;
     UINT     height     = 0;
     uint64_t generation = 0;
+    std::wstring path;
 };
 
 // Düzenleme durumu — decode sonucunun düzenlenebilir kopyası (UI thread'e özel)
@@ -134,6 +135,7 @@ struct EditState
 };
 static EditState g_edit;
 static std::atomic<bool> g_isSaving{false};  // arka plan kayıt devam ediyor mu
+static bool g_closeAfterSave = false;
 
 struct SaveDoneResult
 {
@@ -143,6 +145,10 @@ struct SaveDoneResult
     std::wstring savedPath;    // kaydedilen yol
     std::wstring format;       // kullanılan format
     std::wstring origPath;     // SaveAs öncesi orijinal yol (cache eviction için)
+    uint64_t     generation = 0;  // photo on screen when the save started
+    std::vector<uint8_t> pixels;  // what was written
+    UINT         width     = 0;
+    UINT         height    = 0;
 };
 
 static std::atomic<uint64_t> g_decodeGeneration{0};
@@ -156,6 +162,7 @@ static std::atomic<int>       g_locationConsentAtomic{0};  // 0=NotAsked, 1=Enab
 
 static std::mutex                                       g_cacheMutex;
 static std::unordered_map<std::wstring, DecodeResult*> g_decodeCache;
+static uint64_t                                        g_cacheEpoch = 0;  // a prefetch started before a save may hold the old pixels
 static constexpr size_t                                kCacheMaxSize   = 8;   // ~390MB (12MP × 8)
 static constexpr int                                   kPrefetchRange  = 2;
 
@@ -429,6 +436,7 @@ static void StartDecode(HWND hwnd, const std::wstring& path)
                 {
                     auto* prev = new PreviewResult{};
                     prev->generation = gen;
+                    prev->path       = path;
                     if (ExtractHEICEmbeddedPreview(path,
                             prev->pixels, prev->width, prev->height))
                     {
@@ -488,7 +496,24 @@ static void StartDecode(HWND hwnd, const std::wstring& path)
     });
 }
 
-static void CacheDecodeResult(DecodeResult* result)
+static void ForgetFile(const std::wstring& path)
+{
+    auto same = [&](const auto& e) { return _wcsicmp(e.first.c_str(), path.c_str()) == 0; };
+    {
+        std::lock_guard<std::mutex> lk(g_metaCacheMutex);
+        std::erase_if(g_metaCache, same);
+    }
+    std::lock_guard<std::mutex> lk(g_cacheMutex);
+    ++g_cacheEpoch;
+    std::erase_if(g_decodeCache, [&](const auto& e)
+    {
+        if (!same(e)) return false;
+        delete e.second;
+        return true;
+    });
+}
+
+static void CacheDecodeResult(DecodeResult* result, uint64_t epoch)
 {
     std::unordered_set<std::wstring> desired;
     {
@@ -498,7 +523,7 @@ static void CacheDecodeResult(DecodeResult* result)
     DecodeResult* evicted = nullptr;
     {
         std::lock_guard<std::mutex> lock(g_cacheMutex);
-        if (g_decodeCache.count(result->path))
+        if (g_decodeCache.count(result->path) || epoch != g_cacheEpoch)
             evicted = result;
         else
         {
@@ -892,9 +917,11 @@ static void PostThumbFromPixels(HWND hwnd, const DecodeResult& result)
 
 static void RunFullJob(HWND hwnd, const std::wstring& path)
 {
+    uint64_t epoch = 0;
     {
         std::lock_guard<std::mutex> lock(g_cacheMutex);
         if (g_decodeCache.count(path)) return;
+        epoch = g_cacheEpoch;
     }
     auto* result = new DecodeResult();
     result->path = path;
@@ -913,7 +940,7 @@ static void RunFullJob(HWND hwnd, const std::wstring& path)
     const bool   hasGps = result->info.hasGpsDecimal;
     const double gpsLat = result->info.gpsLatDecimal;
     const double gpsLon = result->info.gpsLonDecimal;
-    CacheDecodeResult(result);
+    CacheDecodeResult(result, epoch);
     if (hasGps) EnqueueLocationPrefetch(gpsLat, gpsLon);
 }
 
@@ -1363,6 +1390,34 @@ static void TriggerThumbFetches(HWND hwnd)
 
 // --- Yardımcı: ViewState'in UI alanlarını koruyarak navigasyon ---
 
+static void ResetViewState()
+{
+    bool            keepPanel    = g_viewState.showInfoPanel;
+    float           keepAnimW    = g_viewState.panelAnimWidth;
+    bool            keep12h      = g_viewState.use12HourTime;
+    bool            keepStrip    = g_viewState.showThumbStrip;
+    float           keepStripH   = g_viewState.stripAnimHeight;
+    LocationConsent keepConsent  = g_viewState.locationConsent;
+    g_viewState = ViewState{};
+    g_viewState.showInfoPanel   = keepPanel;
+    g_viewState.panelAnimWidth  = keepAnimW;
+    g_viewState.use12HourTime   = keep12h;
+    g_viewState.showThumbStrip  = keepStrip;
+    g_viewState.stripAnimHeight = keepStripH;
+    g_viewState.locationConsent = keepConsent;
+}
+
+static void ShowNothing(HWND hwnd)
+{
+    ++g_decodeGeneration;
+    if (g_renderer) { g_renderer->ClearAnimation(); g_renderer->ClearImage(); g_renderer->SetStripSlots({}, 0); }
+    ResetViewState();
+    g_imageInfo   = ImageInfo{};
+    g_edit        = EditState{};
+    UpdateWindowTitle(hwnd, L"");
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
 static void NavigateTo(HWND hwnd, const std::wstring& path)
 {
     KillTimer(hwnd, kAnimTimerID);
@@ -1384,12 +1439,13 @@ static void NavigateTo(HWND hwnd, const std::wstring& path)
         left->width  = g_edit.width;
         left->height = g_edit.height;
         left->info   = g_imageInfo;
-        CacheDecodeResult(left);
+        CacheDecodeResult(left, g_cacheEpoch);  // only the UI thread changes the epoch
     }
 
     // Edit durumunu temizle — navigasyonda kaydedilmemiş değişiklikler atılır
     g_edit.isDirty             = false;
     g_edit.pixels.clear();
+    g_edit.filePath.clear();   // empty until the new photo is on screen: nothing may act on the one being left
     g_viewState.editDirty      = false;
     g_viewState.editIsAnimated = false;
     g_viewState.editToolbarAlpha       = 0.0f;
@@ -1401,19 +1457,7 @@ static void NavigateTo(HWND hwnd, const std::wstring& path)
     KillTimer(hwnd, kTooltipFadeTimerID);
     KillTimer(hwnd, kMapAttribTimerID);
 
-    bool            keepPanel    = g_viewState.showInfoPanel;
-    float           keepAnimW    = g_viewState.panelAnimWidth;
-    bool            keep12h      = g_viewState.use12HourTime;
-    bool            keepStrip    = g_viewState.showThumbStrip;
-    float           keepStripH   = g_viewState.stripAnimHeight;
-    LocationConsent keepConsent  = g_viewState.locationConsent;
-    g_viewState = ViewState{};
-    g_viewState.showInfoPanel   = keepPanel;
-    g_viewState.panelAnimWidth  = keepAnimW;
-    g_viewState.use12HourTime   = keep12h;
-    g_viewState.showThumbStrip  = keepStrip;
-    g_viewState.stripAnimHeight = keepStripH;
-    g_viewState.locationConsent = keepConsent;
+    ResetViewState();
     if (g_navigator)
     {
         g_viewState.imageIndex = g_navigator->index() + 1;
@@ -1497,8 +1541,8 @@ static void NavigateTo(HWND hwnd, const std::wstring& path)
     // Filmstrip thumbnail varsa geçici önizleme olarak göster — tam decode gelince değişir.
     // HEIC istisnası kaldırıldı: gömülü thumbnail'i olmayan eski Lumina-düzenli HEIC'lerde
     // önizleme gösterilmezdi; ekranda 2 saniye önceki fotoğraf kalıyordu.
-    if (g_renderer && g_renderer->HasThumbnail(path))
-        g_renderer->ShowThumbnailAsPlaceholder(path);
+    if (g_renderer && g_renderer->HasThumbnail(path) && g_renderer->ShowThumbnailAsPlaceholder(path))
+        g_edit.filePath = path;
     InvalidateRect(hwnd, nullptr, FALSE);
 }
 
@@ -1696,7 +1740,9 @@ static std::wstring ShowSaveAsDialog(HWND hwnd, const std::wstring& currentPath)
     DWORD idx = ofn.nFilterIndex - 1; // 0 tabanlı
     if (idx < ARRAYSIZE(kExts)) {
         auto dot = result.rfind(L'.');
-        std::wstring stem = (dot != std::wstring::npos) ? result.substr(0, dot) : result;
+        auto sep = result.find_last_of(L"\\/");
+        const bool hasExt = (dot != std::wstring::npos) && (sep == std::wstring::npos || dot > sep);
+        std::wstring stem = hasExt ? result.substr(0, dot) : result;
         std::wstring corrected = stem + L'.' + kExts[idx];
 
         // Uzantı değiştiyse ve hedef dosya mevcutsa overwrite sor
@@ -2188,7 +2234,8 @@ static void ResizeDlgAdjust(HWND /*hwnd*/, int btnId)
 
 static void DoDeleteConfirmed(HWND hwnd)
 {
-    std::wstring pathDblNull = g_edit.filePath + L'\0' + L'\0';
+    const std::wstring path = g_edit.filePath;
+    std::wstring pathDblNull = path + L'\0' + L'\0';
     SHFILEOPSTRUCTW fos = {};
     fos.hwnd   = hwnd;
     fos.wFunc  = FO_DELETE;
@@ -2197,23 +2244,12 @@ static void DoDeleteConfirmed(HWND hwnd)
 
     if (SHFileOperationW(&fos) == 0 && !fos.fAnyOperationsAborted)
     {
-        {
-            std::lock_guard<std::mutex> lk(g_cacheMutex);
-            g_decodeCache.erase(g_edit.filePath);
-        }
+        ForgetFile(path);
 
         std::wstring nextPath = g_navigator->refresh();
 
         if (g_navigator->empty())
-        {
-            ++g_decodeGeneration;
-            if (g_renderer) { g_renderer->ClearImage(); g_renderer->SetStripSlots({}, 0); }
-            g_viewState   = ViewState{};
-            g_imageInfo   = ImageInfo{};
-            g_edit        = EditState{};
-            UpdateWindowTitle(hwnd, L"");
-            InvalidateRect(hwnd, nullptr, FALSE);
-        }
+            ShowNothing(hwnd);
         else
         {
             NavigateTo(hwnd, nextPath);
@@ -2225,6 +2261,7 @@ static void DoDelete(HWND hwnd)
 {
     if (g_edit.filePath.empty()) return;
     if (!g_navigator || g_navigator->empty()) return;
+    if (g_isSaving.load()) return;  // the save would bring the deleted file back
 
     if (g_edit.isDirty)
     {
@@ -2251,6 +2288,7 @@ static void DoDelete(HWND hwnd)
 static void DoDiscard(HWND hwnd)
 {
     if (!g_edit.isDirty) return;
+    if (g_isSaving.load()) return;
     g_edit.isDirty         = false;
     g_edit.pixels.clear();   // still the edited pixels; must not reach the decode cache
     g_viewState.editDirty  = false;
@@ -2269,13 +2307,17 @@ static void DoDiscard(HWND hwnd)
     InvalidateRect(hwnd, nullptr, FALSE);
 }
 
+static void DoSaveAs(HWND hwnd);
+
 static void DoSave(HWND hwnd)
 {
     if (!g_edit.isDirty || g_edit.pixels.empty()) return;
     if (g_isSaving.load()) return;
+    if (!CanOverwriteImage(g_edit.filePath, g_edit.format)) { DoSaveAs(hwnd); return; }
 
     g_isSaving.store(true);
     auto* r    = new SaveDoneResult();
+    r->generation = g_decodeGeneration.load();
     r->isSaveAs  = false;
     r->savedPath = g_edit.filePath;
     r->origPath  = g_edit.filePath;
@@ -2287,6 +2329,7 @@ static void DoSave(HWND hwnd)
     std::thread([hwnd, r, pixels = std::move(pixels), w, h]() mutable {
         CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         r->success = SaveImage(r->savedPath, r->format, pixels.data(), w, h, r->origPath);
+        r->pixels = std::move(pixels); r->width = w; r->height = h;
         CoUninitialize();
         PostMessage(hwnd, WM_SAVE_DONE, 0, reinterpret_cast<LPARAM>(r));
     }).detach();
@@ -2303,6 +2346,7 @@ static void DoSaveAs(HWND hwnd)
 
     g_isSaving.store(true);
     auto* r    = new SaveDoneResult();
+    r->generation = g_decodeGeneration.load();
     r->isSaveAs  = true;
     r->savedPath = newPath;
     r->origPath  = g_edit.filePath;
@@ -2314,6 +2358,7 @@ static void DoSaveAs(HWND hwnd)
     std::thread([hwnd, r, pixels = std::move(pixels), w, h, srcPath]() mutable {
         CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         r->success = SaveImage(r->savedPath, r->format, pixels.data(), w, h, srcPath);
+        r->pixels = std::move(pixels); r->width = w; r->height = h;
         CoUninitialize();
         PostMessage(hwnd, WM_SAVE_DONE, 0, reinterpret_cast<LPARAM>(r));
     }).detach();
@@ -2421,13 +2466,18 @@ static void DoConvertConfirmed(HWND hwnd)
     if (g_edit.pixels.empty() || g_isSaving.load()) return;
 
     const ConvertFormatInfo& fi = kConvertFormats[g_viewState.convertFormat];
-    const std::wstring target = ShowConvertSaveDialog(hwnd, g_edit.filePath, fi);
-    if (target.empty()) return;
+    // The dialog pumps messages: the folder watcher can move the view to another photo meanwhile
+    auto pixels = g_edit.pixels;
+    UINT w = g_edit.width, h = g_edit.height;
+    std::wstring srcPath = g_edit.filePath;
 
     SaveOptions opts;
     opts.quality      = fi.defaultQuality > 0 ? g_viewState.convertQuality : 0;
     opts.lossless     = g_viewState.convertLossless && wcscmp(fi.format, L"WebP") == 0;
     opts.flattenBlack = g_viewState.convertFlattenBlack;
+
+    const std::wstring target = ShowConvertSaveDialog(hwnd, srcPath, fi);
+    if (target.empty()) return;
 
     CloseConvertDialog(hwnd);
     SetWindowTextW(hwnd, L"Converting… — Lumina");
@@ -2436,12 +2486,9 @@ static void DoConvertConfirmed(HWND hwnd)
     auto* r      = new SaveDoneResult();
     r->isConvert = true;
     r->savedPath = target;
-    r->origPath  = g_edit.filePath;
+    r->origPath  = srcPath;
     r->format    = fi.format;
 
-    auto pixels = g_edit.pixels;
-    UINT w = g_edit.width, h = g_edit.height;
-    std::wstring srcPath = g_edit.filePath;
     std::thread([hwnd, r, pixels = std::move(pixels), w, h, srcPath, opts]() mutable {
         CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         r->success = SaveImage(r->savedPath, r->format, pixels.data(), w, h, srcPath, opts);
@@ -2742,23 +2789,22 @@ static void Timer_EditMoreFade(HWND hwnd)
 static void Timer_DirChange(HWND hwnd)
 {
     KillTimer(hwnd, kDirChangeTimerID);
-    if (g_navigator && !g_navigator->empty())
+    if (g_navigator)
     {
-        std::wstring currentPath = g_navigator->current();
-        bool currentExists =
-            GetFileAttributesW(currentPath.c_str()) != INVALID_FILE_ATTRIBUTES;
-        g_navigator->refresh();
-        if (g_navigator->empty())
+        const std::wstring selected = g_navigator->selected();
+        // An unsaved edit, or a copy made with Save As, stays on screen even if the navigator's file is gone
+        const bool keepView = g_edit.isDirty
+            || (!g_edit.filePath.empty() && GetFileAttributesW(g_edit.filePath.c_str()) != INVALID_FILE_ATTRIBUTES);
+        g_navigator->refresh(keepView);
+        if (g_navigator->empty() && !keepView)
         {
-            if (g_renderer) { g_renderer->ClearImage(); g_renderer->SetStripSlots({}, 0); }
-            g_viewState = ViewState{};
-            InvalidateRect(hwnd, nullptr, FALSE);
+            if (!selected.empty()) ShowNothing(hwnd);
         }
         else
         {
-            g_viewState.imageIndex = g_navigator->index() + 1;
+            g_viewState.imageIndex = g_navigator->empty() ? 0 : g_navigator->index() + 1;
             g_viewState.imageTotal = g_navigator->total();
-            if (!currentExists && !g_viewState.editDirty)
+            if (!keepView && _wcsicmp(g_navigator->selected().c_str(), selected.c_str()) != 0)
             {
                 NavigateTo(hwnd, g_navigator->current());
             }
@@ -2894,6 +2940,12 @@ static bool KeyDown_DeleteDlg(HWND hwnd, WPARAM wParam)
     return true;
 }
 
+static void CloseViewer(HWND hwnd)
+{
+    if (g_isSaving.load()) g_closeAfterSave = true;
+    else                   DestroyWindow(hwnd);
+}
+
 static LRESULT On_WM_KEYDOWN(HWND hwnd, WPARAM wParam)
 {
     ResetIndexIdleTimer(hwnd);
@@ -2906,11 +2958,11 @@ static LRESULT On_WM_KEYDOWN(HWND hwnd, WPARAM wParam)
     switch (wParam)
     {
     case VK_ESCAPE:
-        DestroyWindow(hwnd);
+        CloseViewer(hwnd);
         break;
     case 'W':
         if (GetKeyState(VK_CONTROL) & 0x8000)
-            DestroyWindow(hwnd);
+            CloseViewer(hwnd);
         break;
     case 'I':
         g_viewState.showInfoPanel = !g_viewState.showInfoPanel;
@@ -4426,23 +4478,63 @@ static LRESULT On_WM_LBUTTONDBLCLK(HWND hwnd, WPARAM wParam, LPARAM lParam)
     return 0;
 }
 
+// The photo on screen, or the one being loaded.
+static std::wstring ShownPath()
+{
+    if (!g_edit.filePath.empty() || !g_navigator) return g_edit.filePath;
+    return g_navigator->current();
+}
+
+static void LoadSavedThumbnail(const SaveDoneResult& r)
+{
+    if (g_renderer && !r.pixels.empty() && r.width > 0 && r.height > 0)
+    {
+        constexpr UINT kTargetH = static_cast<UINT>(StripLayout::ThumbH);
+        const float aspect = static_cast<float>(r.width) / static_cast<float>(r.height);
+        const UINT  thumbH = kTargetH;
+        const UINT  thumbW = max(1u, static_cast<UINT>(thumbH * aspect));
+        std::vector<uint8_t> tp(static_cast<size_t>(thumbW) * thumbH * 4);
+        for (UINT dy = 0; dy < thumbH; ++dy)
+            for (UINT dx = 0; dx < thumbW; ++dx)
+            {
+                UINT sy = dy * r.height / thumbH;
+                UINT sx = dx * r.width  / thumbW;
+                const uint8_t* s = &r.pixels[(static_cast<size_t>(sy) * r.width + sx) * 4];
+                uint8_t*       d = &tp[(static_cast<size_t>(dy) * thumbW + dx) * 4];
+                d[0]=s[0]; d[1]=s[1]; d[2]=s[2]; d[3]=s[3];
+            }
+        g_renderer->LoadThumbnail(r.savedPath, tp.data(), thumbW, thumbH);
+    }
+}
+
+// The file on screen was just rewritten: whatever was decoded from it before is out of date.
+static void ReloadIfShown(HWND hwnd, const std::wstring& savedPath)
+{
+    const std::wstring shown = ShownPath();
+    if (g_edit.isDirty || shown.empty() || _wcsicmp(shown.c_str(), savedPath.c_str()) != 0) return;
+    g_edit.pixels.clear();
+    StartDecode(hwnd, shown);
+}
+
 static LRESULT On_WM_SAVE_DONE(HWND hwnd, LPARAM lParam)
 {
     auto* r = reinterpret_cast<SaveDoneResult*>(lParam);
     g_isSaving.store(false);
+    const bool close = g_closeAfterSave && r->success;
+    g_closeAfterSave = false;
+    if (close)
+    {
+        delete r;
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    if (r->success) ForgetFile(r->savedPath);
     if (r->isConvert)
     {
-        UpdateWindowTitle(hwnd, g_edit.filePath);
+        UpdateWindowTitle(hwnd, ShownPath());
         if (r->success)
         {
-            {
-                std::lock_guard<std::mutex> lk(g_metaCacheMutex);
-                g_metaCache.erase(r->savedPath);
-            }
-            {
-                std::lock_guard<std::mutex> lk(g_cacheMutex);
-                g_decodeCache.erase(r->savedPath);
-            }
+            ReloadIfShown(hwnd, r->savedPath);
             SetTimer(hwnd, kDirChangeTimerID, 200, nullptr);
         }
         else
@@ -4460,7 +4552,12 @@ static LRESULT On_WM_SAVE_DONE(HWND hwnd, LPARAM lParam)
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
-    if (r->success)
+    if (r->success && r->generation != g_decodeGeneration.load())
+    {
+        ReloadIfShown(hwnd, r->savedPath);
+        LoadSavedThumbnail(*r);
+    }
+    else if (r->success)
     {
         if (r->isSaveAs) {
             g_edit.filePath = r->savedPath;
@@ -4490,20 +4587,16 @@ static LRESULT On_WM_SAVE_DONE(HWND hwnd, LPARAM lParam)
                 g_imageInfo.filename = (sep != std::wstring::npos) ? r->savedPath.substr(sep + 1) : r->savedPath;
             }
         }
+        if (r->isSaveAs && r->origPath != r->savedPath)
+            ForgetFile(r->origPath);
         {
             std::lock_guard<std::mutex> lk(g_metaCacheMutex);
-            g_metaCache.erase(r->savedPath);
-            if (r->isSaveAs && r->origPath != r->savedPath)
-                g_metaCache.erase(r->origPath);
             ImageInfo updatedMeta = g_imageInfo;
             updatedMeta.format    = r->format;
             g_metaCache[r->savedPath] = std::move(updatedMeta);
         }
         {
             std::lock_guard<std::mutex> lk(g_cacheMutex);
-            g_decodeCache.erase(r->savedPath);
-            if (r->isSaveAs && r->origPath != r->savedPath)
-                g_decodeCache.erase(r->origPath);
             if (!g_edit.pixels.empty() && g_edit.width > 0 && g_edit.height > 0)
             {
                 if (g_decodeCache.size() >= kCacheMaxSize)
@@ -4522,24 +4615,7 @@ static LRESULT On_WM_SAVE_DONE(HWND hwnd, LPARAM lParam)
                 g_decodeCache[r->savedPath] = cached;
             }
         }
-        if (g_renderer && !g_edit.pixels.empty() && g_edit.width > 0 && g_edit.height > 0)
-        {
-            constexpr UINT kTargetH = static_cast<UINT>(StripLayout::ThumbH);
-            const float aspect = static_cast<float>(g_edit.width) / static_cast<float>(g_edit.height);
-            const UINT  thumbH = kTargetH;
-            const UINT  thumbW = max(1u, static_cast<UINT>(thumbH * aspect));
-            std::vector<uint8_t> tp(static_cast<size_t>(thumbW) * thumbH * 4);
-            for (UINT dy = 0; dy < thumbH; ++dy)
-                for (UINT dx = 0; dx < thumbW; ++dx)
-                {
-                    UINT sy = dy * g_edit.height / thumbH;
-                    UINT sx = dx * g_edit.width  / thumbW;
-                    const uint8_t* s = &g_edit.pixels[(static_cast<size_t>(sy) * g_edit.width + sx) * 4];
-                    uint8_t*       d = &tp[(static_cast<size_t>(dy) * thumbW + dx) * 4];
-                    d[0]=s[0]; d[1]=s[1]; d[2]=s[2]; d[3]=s[3];
-                }
-            g_renderer->LoadThumbnail(r->savedPath, tp.data(), thumbW, thumbH);
-        }
+        LoadSavedThumbnail(*r);
     }
     else
     {
@@ -4612,6 +4688,7 @@ static LRESULT On_WM_PREVIEW_DONE(HWND hwnd, LPARAM lParam)
     {
         g_renderer->LoadImageFromPixels(
             prev->pixels.data(), prev->width, prev->height, L"");
+        g_edit.filePath = prev->path;
         InvalidateRect(hwnd, nullptr, FALSE);
     }
     delete prev;
@@ -4790,6 +4867,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             ApplyTitleBarTheme(hwnd);
         return 0;
 
+    case WM_CLOSE:
+        CloseViewer(hwnd);
+        return 0;
+
+    case WM_QUERYENDSESSION:
+        return !g_isSaving.load();
+
     case WM_DESTROY:
         return On_WM_DESTROY(hwnd);
     }
@@ -4818,7 +4902,13 @@ int WINAPI WinMain(
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     std::wstring filePath;
-    if (argc >= 2) filePath = argv[1];
+    if (argc >= 2)
+    {
+        // Same spelling as the navigator's paths; the Recycle Bin also needs a full path
+        wchar_t* full = _wfullpath(nullptr, argv[1], 0);
+        filePath = full ? full : argv[1];
+        free(full);
+    }
     LocalFree(argv);
 
     WNDCLASSEX wc    = {};

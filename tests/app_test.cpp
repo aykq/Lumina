@@ -47,8 +47,10 @@ namespace fake {
         DeleteFileW(from.c_str());
         return 0;
     }
+    void (*duringDialog)() = nullptr;
     BOOL SaveDialog(OPENFILENAMEW* ofn)
     {
+        if (duringDialog) duringDialog();
         if (dialogAnswer.empty()) return FALSE;
         wcsncpy_s(ofn->lpstrFile, ofn->nMaxFile, dialogAnswer.c_str(), _TRUNCATE);
         if (dialogFilter) ofn->nFilterIndex = dialogFilter;
@@ -103,6 +105,8 @@ static std::atomic<bool> g_blockSave{false};
 struct SaveCall { std::wstring path, format, source; std::vector<uint8_t> pixels; UINT w, h; };
 static std::vector<SaveCall> g_saves;
 static bool g_saveResult = true;
+static bool g_canOverwrite = true;
+bool CanOverwriteImage(const std::wstring&, const std::wstring&) { return g_canOverwrite; }
 
 bool DecodeImage(const std::wstring& path, DecodeOutput& out, int)
 {
@@ -184,6 +188,9 @@ static std::wstring Open(const wchar_t* name, std::initializer_list<const wchar_
     g_isSaving = false;
     g_saves.clear();
     g_saveResult = true;
+    g_canOverwrite = true;
+    g_closeAfterSave = false;
+    fake::duringDialog = nullptr;
     g_screen.clear();
     fake::recycled.clear();
     fake::deleteFails = false;
@@ -253,7 +260,7 @@ TEST("a delete the shell refuses changes nothing")
     CHECK(Shown() == 'b');
     CHECK(g_navigator->total() == 3);
 }
-KNOWN_BUG("delete pressed while the next photo is still loading does not delete the previous one")
+TEST("delete pressed while the next photo is still loading does not delete the previous one")
 {
     auto d = Open(L"a.jpg");
     Key(VK_RIGHT);
@@ -321,7 +328,7 @@ TEST("a failed save keeps the edit and says so")
     CHECK(g_viewState.showUnsavedWarningDialog);
     CHECK(g_viewState.noticeKind == 2);
 }
-KNOWN_BUG("moving on while a save runs does not file the new photo's pixels under the saved name")
+TEST("moving on while a save runs does not file the new photo's pixels under the saved name")
 {
     auto d = Open(L"a.jpg");
     Key(VK_OEM_6);
@@ -341,7 +348,7 @@ KNOWN_BUG("moving on while a save runs does not file the new photo's pixels unde
     CHECK(g_saves[0].path == d + L"\\a.jpg");
     CHECK((std::max)(g_saves[0].pixels[0], g_saves[0].pixels[1]) == 'a');
 }
-KNOWN_BUG("moving on while Save As runs keeps delete aimed at the photo on screen")
+TEST("moving on while Save As runs keeps delete aimed at the photo on screen")
 {
     auto d = Open(L"a.jpg");
     Key(VK_OEM_6);
@@ -380,7 +387,7 @@ TEST("Save As over an existing file under the corrected extension needs a yes")
     CHECK(fake::messageBoxes == 1);
     CHECK(!g_isSaving);
 }
-KNOWN_BUG("Save As name without extension inside a dotted folder stays in that folder")
+TEST("Save As name without extension inside a dotted folder stays in that folder")
 {
     auto d = Open(L"a.jpg") + L"\\my.photos";
     CreateDirectoryW(d.c_str(), nullptr);
@@ -447,7 +454,7 @@ TEST("current file deleted outside with unsaved edits keeps the edit on screen")
     CHECK(g_edit.isDirty);
     CHECK(g_edit.filePath == d + L"\\b.jpg");
 }
-KNOWN_BUG("after that, Right goes to the following photo instead of skipping it")
+TEST("after that, Right goes to the following photo instead of skipping it")
 {
     auto d = Open(L"b.jpg", { L"a.jpg", L"b.jpg", L"c.jpg", L"d.jpg" });
     Key(VK_OEM_6);
@@ -456,7 +463,7 @@ KNOWN_BUG("after that, Right goes to the following photo instead of skipping it"
     Key(VK_RIGHT); REQUIRE(Pump(WM_DECODE_DONE));
     CHECK(Shown() == 'c');
 }
-KNOWN_BUG("folder emptied then refilled from outside shows the new file")
+TEST("folder emptied then refilled from outside shows the new file")
 {
     auto d = Open(L"a.jpg", { L"a.jpg" });
     DeleteFileW((d + L"\\a.jpg").c_str());
@@ -479,7 +486,7 @@ TEST("a second save or a rotate is ignored while a save runs")
     Sleep(50);
     CHECK(g_saves.size() == 1);
 }
-KNOWN_BUG("Esc during a save does not close the window before the file is written")
+TEST("Esc during a save does not close the window before the file is written")
 {
     Open(L"a.jpg");
     Key(VK_OEM_6);
@@ -491,7 +498,7 @@ KNOWN_BUG("Esc during a save does not close the window before the file is writte
     REQUIRE(Pump(WM_SAVE_DONE));
     CHECK(destroyed == 0);
 }
-KNOWN_BUG("Discard pressed during a save does not drop an edit that is being written")
+TEST("Discard pressed during a save does not drop an edit that is being written")
 {
     Open(L"a.jpg");
     Key(VK_OEM_6);
@@ -502,6 +509,174 @@ KNOWN_BUG("Discard pressed during a save does not drop an edit that is being wri
     g_blockSave = false;
     REQUIRE(Pump(WM_SAVE_DONE));
     CHECK(stillDirty);
+}
+TEST("closing the window during a save waits for it, a failed save keeps the window")
+{
+    for (bool ok : { true, false })
+    {
+        Open(L"a.jpg");
+        Key(VK_OEM_6);
+        g_blockSave = true;
+        g_saveResult = ok;
+        DoSave(nullptr);
+        CHECK(WndProc(nullptr, WM_QUERYENDSESSION, 0, 0) == FALSE);
+        WndProc(nullptr, WM_CLOSE, 0, 0);
+        CHECK(fake::destroys == 0);
+        g_blockSave = false;
+        REQUIRE(Pump(WM_SAVE_DONE));
+        CHECK(fake::destroys == (ok ? 1 : 0));
+        CHECK(g_viewState.showUnsavedWarningDialog == !ok);
+        CHECK(ok || g_edit.isDirty);
+        if (ok) continue;
+        Key(VK_RETURN);
+        CHECK(WndProc(nullptr, WM_QUERYENDSESSION, 0, 0) == TRUE);
+        WndProc(nullptr, WM_CLOSE, 0, 0);
+        CHECK(fake::destroys == 1);
+    }
+}
+TEST("leaving and coming back during a save shows the saved file, not the old pixels")
+{
+    auto d = Open(L"a.jpg");
+    Key(VK_OEM_6);
+    g_blockSave = true;
+    DoSave(nullptr);
+    Key(VK_RIGHT); REQUIRE(Pump(WM_DECODE_DONE));
+    Key(VK_LEFT);
+    if (Shown() != 'a') REQUIRE(Pump(WM_DECODE_DONE));
+    WriteText(d + L"\\a.jpg", "S");
+    g_blockSave = false;
+    REQUIRE(Pump(WM_SAVE_DONE));
+    CHECK(g_edit.pixels.empty());
+    REQUIRE(Pump(WM_DECODE_DONE));
+    CHECK(Shown() == 'S');
+    CHECK(g_edit.filePath == d + L"\\a.jpg" && !g_edit.isDirty);
+}
+TEST("a prefetch that read the file before a save cannot bring its old pixels back")
+{
+    auto d = Open(L"b.jpg");
+    const std::wstring a = d + L"\\a.jpg";
+    const uint64_t before = g_cacheEpoch;
+    auto stale = [&] { auto* r = new DecodeResult(); r->path = a; r->pixels = { 1, 2, 3, 4 }; r->width = r->height = 1; return r; };
+    CacheDecodeResult(stale(), before);
+    CHECK(g_decodeCache.count(a) == 1);
+    ForgetFile(d + L"\\A.JPG");
+    CHECK(g_decodeCache.count(a) == 0);
+    CacheDecodeResult(stale(), before);
+    CHECK(g_decodeCache.count(a) == 0);
+}
+TEST("a save that fails after moving on says so and leaves the new photo alone")
+{
+    auto d = Open(L"a.jpg");
+    Key(VK_OEM_6);
+    g_blockSave = true;
+    g_saveResult = false;
+    DoSave(nullptr);
+    Key(VK_RIGHT); REQUIRE(Pump(WM_DECODE_DONE));
+    g_blockSave = false;
+    REQUIRE(Pump(WM_SAVE_DONE));
+    CHECK(g_viewState.showUnsavedWarningDialog && g_viewState.noticeKind == 2);
+    CHECK(Shown() == 'b' && g_edit.filePath == d + L"\\b.jpg");
+}
+TEST("delete is ignored while a save runs")
+{
+    auto d = Open(L"a.jpg");
+    Key(VK_OEM_6);
+    g_blockSave = true;
+    DoSave(nullptr);
+    Key(VK_RIGHT); REQUIRE(Pump(WM_DECODE_DONE));
+    Key(VK_DELETE); Key(VK_RETURN);
+    CHECK(!g_viewState.showDeleteConfirmDialog && fake::recycled.empty());
+    g_blockSave = false;
+    REQUIRE(Pump(WM_SAVE_DONE));
+    Key(VK_DELETE); Key(VK_RETURN);
+    CHECK(fake::recycled.size() == 1 && NameOf(fake::recycled[0]) == L"b.jpg");
+}
+TEST("delete works on the new photo as soon as its preview is on screen")
+{
+    auto d = Open(L"a.jpg");
+    Key(VK_RIGHT);
+    auto* p = new PreviewResult();
+    p->generation = g_decodeGeneration.load();
+    p->path = d + L"\\b.jpg";
+    p->pixels = { 'b', 0, 0, 255 };
+    p->width = p->height = 1;
+    On_WM_PREVIEW_DONE(nullptr, reinterpret_cast<LPARAM>(p));
+    Key(VK_DELETE);
+    CHECK(g_imageInfo.filename == L"b.jpg");
+    Key(VK_RETURN);
+    CHECK(Exists(d + L"\\a.jpg") && !Exists(d + L"\\b.jpg"));
+}
+TEST("Save on a file that cannot be overwritten asks for a new name instead")
+{
+    auto d = Open(L"a.jpg");
+    Key(VK_OEM_6);
+    g_canOverwrite = false;
+    DoSave(nullptr);
+    CHECK(!g_isSaving && g_edit.isDirty);
+    fake::dialogAnswer = d + L"\\copy.png";
+    fake::dialogFilter = 2;
+    DoSave(nullptr);
+    REQUIRE(Pump(WM_SAVE_DONE));
+    REQUIRE(g_saves.size() == 1);
+    CHECK(g_saves[0].path == d + L"\\copy.png");
+    CHECK(g_edit.filePath == d + L"\\copy.png" && !g_edit.isDirty);
+}
+TEST("Convert writes the photo it was opened for even if the view moves behind the dialog")
+{
+    auto d = Open(L"a.jpg");
+    DoOpenConvertDialog(nullptr);
+    fake::dialogAnswer = d + L"\\out";
+    static std::wstring gone;
+    gone = d + L"\\a.jpg";
+    fake::duringDialog = [] { DeleteFileW(gone.c_str()); Timer_DirChange(nullptr); Pump(WM_DECODE_DONE); };
+    DoConvertConfirmed(nullptr);
+    REQUIRE(Pump(WM_SAVE_DONE));
+    REQUIRE(g_saves.size() == 1);
+    CHECK(Shown() == 'b');
+    CHECK(g_saves[0].pixels[0] == 'a' && g_saves[0].source == gone);
+}
+TEST("a copy made with Save As stays on screen when the original disappears")
+{
+    auto d = Open(L"a.jpg");
+    Key(VK_OEM_6);
+    fake::dialogAnswer = d + L"\\z.png";
+    fake::dialogFilter = 2;
+    DoSaveAs(nullptr);
+    REQUIRE(Pump(WM_SAVE_DONE));
+    WriteText(d + L"\\z.png", "z");
+    DeleteFileW((d + L"\\a.jpg").c_str());
+    Timer_DirChange(nullptr);
+    CHECK(g_edit.filePath == d + L"\\z.png");
+    Key(VK_RIGHT); REQUIRE(Pump(WM_DECODE_DONE));
+    CHECK(Shown() == 'b');
+}
+TEST("an emptied folder clears the view, keeps the settings and shows a new file")
+{
+    auto d = Open(L"a.jpg", { L"a.jpg" });
+    g_viewState.showInfoPanel = true;
+    g_viewState.showThumbStrip = false;
+    g_viewState.locationConsent = LocationConsent::Disabled;
+    DeleteFileW((d + L"\\a.jpg").c_str());
+    Timer_DirChange(nullptr);
+    CHECK(g_screen.empty() && g_edit.filePath.empty() && fake::title == L"Lumina");
+    WriteText(d + L"\\n.jpg", "n");
+    Timer_DirChange(nullptr);
+    REQUIRE(Pump(WM_DECODE_DONE));
+    CHECK(Shown() == 'n');
+    CHECK(g_viewState.imageIndex == 1 && g_viewState.imageTotal == 1);
+    CHECK(g_viewState.showInfoPanel && !g_viewState.showThumbStrip);
+    CHECK(g_viewState.locationConsent == LocationConsent::Disabled);
+}
+TEST("an unsaved edit survives its folder being emptied")
+{
+    auto d = Open(L"a.jpg", { L"a.jpg" });
+    Key(VK_OEM_6);
+    DeleteFileW((d + L"\\a.jpg").c_str());
+    Timer_DirChange(nullptr);
+    CHECK(g_edit.isDirty && g_viewState.editDirty && Shown() == 'a');
+    DoSave(nullptr);
+    REQUIRE(Pump(WM_SAVE_DONE));
+    CHECK(g_saves.size() == 1 && g_saves[0].path == d + L"\\a.jpg");
 }
 TEST("unreadable file shows an error and offers no save")
 {

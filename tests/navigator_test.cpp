@@ -69,6 +69,13 @@ TEST("deleted last file moves to the previous one, then empties")
     CHECK(nav.next().empty());
     CHECK(nav.peek_at(3).empty());
 }
+TEST("deleting the last of several files lands on its neighbour, not the start")
+{
+    auto d = Folder({ L"a.jpg", L"b.jpg", L"c.jpg" });
+    FolderNavigator nav(d + L"\\c.jpg");
+    DeleteFileW((d + L"\\c.jpg").c_str());
+    CHECK(NameOf(nav.refresh()) == L"b.jpg");
+}
 TEST("files added or renamed outside keep the current file selected")
 {
     auto d = Folder({ L"b.jpg", L"c.jpg" });

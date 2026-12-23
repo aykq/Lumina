@@ -170,6 +170,8 @@ TEST("converting a JPEG to PNG carries the camera tag and leaves the source alon
     REQUIRE(SaveImage(d + L"\\b.png", L"PNG", in.pixels.data(), in.width, in.height, d + L"\\a.jpg", SaveOptions{}));
     CHECK(ReadAll(d + L"\\a.jpg") == before);
     CHECK(ReadAll(d + L"\\b.png").find("TestCam") != std::string::npos);
+    const std::string orientationUpright("\x01\x12\x00\x03\x00\x00\x00\x01\x00\x01", 10);
+    CHECK(ReadAll(d + L"\\b.png").find(orientationUpright) != std::string::npos);
     DecodeOutput out;
     REQUIRE(DecodeImage(d + L"\\b.png", out, 0));
     CHECK(out.width == 8 && out.height == 16);

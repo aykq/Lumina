@@ -72,7 +72,8 @@ namespace fake {
     BOOL KillTimerF(HWND, UINT_PTR) { return TRUE; }
     BOOL SetTitle(HWND, LPCWSTR t) { title = t; return TRUE; }
     SHORT KeyState(int k) { return (k == VK_CONTROL && ctrl) ? SHORT(0x8000) : SHORT(0); }
-    BOOL Destroy(HWND) { return TRUE; }
+    int destroys = 0;
+    BOOL Destroy(HWND) { ++destroys; return TRUE; }
 }
 
 #define PostMessageW fake::Post
@@ -190,6 +191,7 @@ static std::wstring Open(const wchar_t* name, std::initializer_list<const wchar_
     fake::dialogAnswer.clear();
     fake::dialogFilter = 0;
     fake::messageBoxes = 0;
+    fake::destroys = 0;
 
     auto d = NewTempDir();
     for (auto f : files) WriteText(d + L"\\" + f, std::string(1, char(f[0])));
@@ -255,8 +257,10 @@ KNOWN_BUG("delete pressed while the next photo is still loading does not delete 
 {
     auto d = Open(L"a.jpg");
     Key(VK_RIGHT);
+    const std::wstring named = g_imageInfo.filename;
     Key(VK_DELETE); Key(VK_RETURN);
     CHECK(Exists(d + L"\\a.jpg"));
+    CHECK(fake::recycled.empty() || NameOf(fake::recycled[0]) == named);
 }
 TEST("unsaved rotation blocks delete with a warning")
 {
@@ -323,17 +327,19 @@ KNOWN_BUG("moving on while a save runs does not file the new photo's pixels unde
     Key(VK_OEM_6);
     g_blockSave = true;
     DoSave(nullptr);
-    Key(VK_RIGHT); Pump(WM_DECODE_DONE);
+    Key(VK_RIGHT); REQUIRE(Pump(WM_DECODE_DONE));
     g_blockSave = false;
-    Pump(WM_SAVE_DONE);
+    REQUIRE(Pump(WM_SAVE_DONE));
     Key(VK_LEFT);
     if (Shown() != 'a') Pump(WM_DECODE_DONE);
     CHECK(Shown() == 'a');
     g_saves.clear();
     Key(VK_OEM_6);
     DoSave(nullptr);
-    Pump(WM_SAVE_DONE);
-    CHECK(g_saves.size() == 1 && (std::max)(g_saves[0].pixels[0], g_saves[0].pixels[1]) == 'a');
+    REQUIRE(Pump(WM_SAVE_DONE));
+    REQUIRE(g_saves.size() == 1);
+    CHECK(g_saves[0].path == d + L"\\a.jpg");
+    CHECK((std::max)(g_saves[0].pixels[0], g_saves[0].pixels[1]) == 'a');
 }
 KNOWN_BUG("moving on while Save As runs keeps delete aimed at the photo on screen")
 {
@@ -343,9 +349,9 @@ KNOWN_BUG("moving on while Save As runs keeps delete aimed at the photo on scree
     fake::dialogFilter = 2;
     g_blockSave = true;
     DoSaveAs(nullptr);
-    Key(VK_RIGHT); Pump(WM_DECODE_DONE);
+    Key(VK_RIGHT); REQUIRE(Pump(WM_DECODE_DONE));
     g_blockSave = false;
-    Pump(WM_SAVE_DONE);
+    REQUIRE(Pump(WM_SAVE_DONE));
     CHECK(g_edit.filePath == d + L"\\b.jpg");
 }
 TEST("Save As retargets later saves to the new file and leaves the source")
@@ -447,7 +453,7 @@ KNOWN_BUG("after that, Right goes to the following photo instead of skipping it"
     Key(VK_OEM_6);
     DeleteFileW((d + L"\\b.jpg").c_str());
     Timer_DirChange(nullptr);
-    Key(VK_RIGHT); Pump(WM_DECODE_DONE);
+    Key(VK_RIGHT); REQUIRE(Pump(WM_DECODE_DONE));
     CHECK(Shown() == 'c');
 }
 KNOWN_BUG("folder emptied then refilled from outside shows the new file")
@@ -458,6 +464,44 @@ KNOWN_BUG("folder emptied then refilled from outside shows the new file")
     WriteText(d + L"\\n.jpg", "n");
     Timer_DirChange(nullptr);
     CHECK(g_navigator->total() == 1);
+}
+TEST("a second save or a rotate is ignored while a save runs")
+{
+    Open(L"a.jpg");
+    Key(VK_OEM_6);
+    g_blockSave = true;
+    DoSave(nullptr);
+    DoSave(nullptr);
+    Key(VK_OEM_6);
+    CHECK(g_edit.width == 1 && g_edit.height == 2);
+    g_blockSave = false;
+    REQUIRE(Pump(WM_SAVE_DONE));
+    Sleep(50);
+    CHECK(g_saves.size() == 1);
+}
+KNOWN_BUG("Esc during a save does not close the window before the file is written")
+{
+    Open(L"a.jpg");
+    Key(VK_OEM_6);
+    g_blockSave = true;
+    DoSave(nullptr);
+    Key(VK_ESCAPE);
+    const int destroyed = fake::destroys;
+    g_blockSave = false;
+    REQUIRE(Pump(WM_SAVE_DONE));
+    CHECK(destroyed == 0);
+}
+KNOWN_BUG("Discard pressed during a save does not drop an edit that is being written")
+{
+    Open(L"a.jpg");
+    Key(VK_OEM_6);
+    g_blockSave = true;
+    DoSave(nullptr);
+    DoDiscard(nullptr);
+    const bool stillDirty = g_edit.isDirty;
+    g_blockSave = false;
+    REQUIRE(Pump(WM_SAVE_DONE));
+    CHECK(stillDirty);
 }
 TEST("unreadable file shows an error and offers no save")
 {

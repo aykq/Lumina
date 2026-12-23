@@ -9,6 +9,7 @@
 struct TestCase { const char* name; void (*fn)(); bool knownBug; };
 inline std::vector<TestCase>& Tests() { static std::vector<TestCase> t; return t; }
 inline int g_failedChecks = 0;
+inline bool g_setupFailed = false;
 inline bool g_quiet = false;
 struct Reg { Reg(const char* n, void (*f)(), bool k) { Tests().push_back({ n, f, k }); } };
 
@@ -18,7 +19,7 @@ struct Reg { Reg(const char* n, void (*f)(), bool k) { Tests().push_back({ n, f,
 #define TEST(name) TEST_IMPL(CAT(test_, __LINE__), name, false)
 #define KNOWN_BUG(name) TEST_IMPL(CAT(test_, __LINE__), name, true)
 #define CHECK(x) do { if (!(x)) { ++g_failedChecks; if (!g_quiet) printf("    failed %s:%d  %s\n", __FILE__, __LINE__, #x); } } while (0)
-#define REQUIRE(x) do { if (!(x)) { ++g_failedChecks; printf("    setup failed %s:%d  %s\n", __FILE__, __LINE__, #x); return; } } while (0)
+#define REQUIRE(x) do { if (!(x)) { ++g_failedChecks; g_setupFailed = true; printf("    setup failed %s:%d  %s\n", __FILE__, __LINE__, #x); return; } } while (0)
 
 inline std::vector<std::wstring>& TempDirs() { static std::vector<std::wstring> d; return d; }
 inline std::wstring NewTempDir()
@@ -46,10 +47,12 @@ inline int RunAll()
     for (auto& t : Tests())
     {
         g_failedChecks = 0;
+        g_setupFailed = false;
         g_quiet = t.knownBug && !getenv("SHOW_KNOWN");
         t.fn();
         if (!t.knownBug && !g_failedChecks) { ++pass; printf("ok        %s\n", t.name); }
         else if (!t.knownBug) { ++fail; printf("FAIL      %s\n", t.name); }
+        else if (g_setupFailed) { ++fail; printf("FAIL      %s (setup)\n", t.name); }
         else if (g_failedChecks) { ++known; printf("KNOWN BUG %s\n", t.name); }
         else { ++fail; printf("FAIL      %s (known bug now passes, promote to TEST)\n", t.name); }
         fflush(stdout);

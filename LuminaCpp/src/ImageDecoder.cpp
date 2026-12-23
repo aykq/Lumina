@@ -3205,7 +3205,12 @@ bool CanOverwriteImage(const std::wstring& path, const std::wstring& format)
     uint8_t sig[4] = {};
     HANDLE hf = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                             nullptr, OPEN_EXISTING, 0, nullptr);
-    if (hf == INVALID_HANDLE_VALUE) return true;
+    if (hf == INVALID_HANDLE_VALUE)
+    {
+        const DWORD err = GetLastError();
+        return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND
+            || (format != L"GIF" && format != L"TIF" && format != L"TIFF");
+    }
     DWORD got = 0;
     ReadFile(hf, sig, 4, &got, nullptr);
     CloseHandle(hf);

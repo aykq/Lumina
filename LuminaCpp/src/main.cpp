@@ -4902,7 +4902,7 @@ int WINAPI WinMain(
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     std::wstring filePath;
-    if (argc >= 2)
+    if (argc >= 2 && *argv[1])
     {
         // Same spelling as the navigator's paths; the Recycle Bin also needs a full path
         wchar_t* full = _wfullpath(nullptr, argv[1], 0);

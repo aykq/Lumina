@@ -251,6 +251,19 @@ TEST("a multi-page TIFF is not overwritten by its edited first page")
     CHECK(ReadAll(p) == before);
     CHECK(!Exists(p + L".lumtmp"));
 }
+TEST("a multi-page TIFF another program has locked is not overwritten either")
+{
+    auto p = NewTempDir() + L"\\a.tif";
+    WriteImage(p, GUID_ContainerFormatTiff, 2, 1, { { 0, 255 }, { 255, 0 } });
+    HANDLE lock = CreateFileW(p.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    REQUIRE(lock != INVALID_HANDLE_VALUE);
+    CHECK(!CanOverwriteImage(p, L"TIFF"));
+    std::thread t([&] { Sleep(400); CloseHandle(lock); });
+    auto px = Bgra({ 10, 20 });
+    CHECK(!SaveImage(p, L"TIFF", px.data(), 2, 1, p, SaveOptions{}));
+    t.join();
+    CHECK(FrameCount(p) == 2);
+}
 TEST("an animated GIF is not overwritten, a copy of its first frame is fine")
 {
     auto d = NewTempDir();

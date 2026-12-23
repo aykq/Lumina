@@ -91,11 +91,40 @@ TEST("non-ASCII names are listed and matched")
     FolderNavigator nav(d + L"\\\x015F\x0131.jpg");
     CHECK(nav.index() == 1);
 }
-KNOWN_BUG("a path written with a forward slash still selects the opened file")
+TEST("a path written with a forward slash still selects the opened file")
 {
     auto d = Folder({ L"a.jpg", L"b.jpg" });
     FolderNavigator nav(d + L"/b.jpg");
     CHECK(nav.index() == 1);
+}
+
+TEST("a kept missing file stays selected, next and prev go to its own neighbours")
+{
+    const std::initializer_list<const wchar_t*> abc = { L"a.jpg", L"b.jpg", L"c.jpg" };
+    struct { const wchar_t *gone, *next, *prev; } cases[] = {
+        { L"a.jpg", L"b.jpg", L"c.jpg" }, { L"b.jpg", L"c.jpg", L"a.jpg" }, { L"c.jpg", L"a.jpg", L"b.jpg" } };
+    for (auto& c : cases)
+        for (bool forward : { true, false })
+        {
+            auto d = Folder(abc);
+            FolderNavigator nav(d + L"\\" + c.gone);
+            DeleteFileW((d + L"\\" + c.gone).c_str());
+            nav.refresh(true);
+            nav.refresh(true);
+            CHECK(NameOf(nav.selected()) == c.gone);
+            CHECK(NameOf(forward ? nav.next() : nav.prev()) == (forward ? c.next : c.prev));
+            CHECK(nav.selected() == nav.current());
+        }
+}
+TEST("a kept missing file that comes back is selected again")
+{
+    auto d = Folder({ L"a.jpg", L"b.jpg", L"c.jpg" });
+    FolderNavigator nav(d + L"\\b.jpg");
+    DeleteFileW((d + L"\\b.jpg").c_str());
+    nav.refresh(true);
+    WriteText(d + L"\\b.jpg");
+    CHECK(NameOf(nav.refresh()) == L"b.jpg");
+    CHECK(NameOf(nav.next()) == L"c.jpg");
 }
 
 int main() { return RunAll(); }

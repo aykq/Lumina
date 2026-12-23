@@ -23,6 +23,11 @@ static bool IsSupportedExtension(const std::wstring& name)
     return false;
 }
 
+static bool SortsBefore(const std::wstring& a, const std::wstring& b)
+{
+    return StrCmpLogicalW(a.c_str(), b.c_str()) < 0;
+}
+
 static std::vector<std::wstring> ScanDirectory(const std::wstring& dir)
 {
     std::vector<std::wstring> files;
@@ -37,18 +42,17 @@ static std::vector<std::wstring> ScanDirectory(const std::wstring& dir)
             files.push_back(dir + L"\\" + name);
     } while (FindNextFileW(hFind, &fd));
     FindClose(hFind);
-    std::sort(files.begin(), files.end(),
-        [](const std::wstring& a, const std::wstring& b) {
-            return StrCmpLogicalW(a.c_str(), b.c_str()) < 0;
-        });
+    std::sort(files.begin(), files.end(), SortsBefore);
     return files;
 }
 
-FolderNavigator::FolderNavigator(const std::wstring& filePath)
+FolderNavigator::FolderNavigator(const std::wstring& openedPath)
 {
+    std::wstring filePath = openedPath;
+    std::replace(filePath.begin(), filePath.end(), L'/', L'\\');
     if (filePath.empty()) return;
 
-    auto pos = filePath.find_last_of(L"\\/");
+    auto pos = filePath.rfind(L'\\');
     if (pos == std::wstring::npos) return;
 
     m_directory = filePath.substr(0, pos);
@@ -64,12 +68,14 @@ FolderNavigator::FolderNavigator(const std::wstring& filePath)
     }
 }
 
-std::wstring FolderNavigator::refresh()
+std::wstring FolderNavigator::refresh(bool keepMissing)
 {
     if (m_directory.empty()) return {};
 
-    std::wstring cur = m_files.empty() ? L"" : m_files[m_index];
+    std::wstring cur = selected();
+    m_missing.clear();
     m_files = ScanDirectory(m_directory);
+    if (keepMissing) m_missing = cur;
 
     if (m_files.empty()) return {};
 
@@ -78,9 +84,13 @@ std::wstring FolderNavigator::refresh()
         if (_wcsicmp(m_files[i].c_str(), cur.c_str()) == 0)
         {
             m_index = i;
+            m_missing.clear();
             return m_files[m_index];
         }
     }
+
+    if (keepMissing)
+        m_index = static_cast<int>(std::lower_bound(m_files.begin(), m_files.end(), cur, SortsBefore) - m_files.begin());
 
     // Mevcut dosya silindi — eski indekse en yakın konuma git
     if (m_index >= static_cast<int>(m_files.size()))
@@ -125,6 +135,7 @@ const std::wstring& FolderNavigator::peek_at_linear(int offset) const
 
 const std::wstring& FolderNavigator::jump(int offset)
 {
+    m_missing.clear();
     if (!m_files.empty())
     {
         int n   = static_cast<int>(m_files.size());
@@ -139,16 +150,26 @@ const std::wstring& FolderNavigator::current() const
     return m_files.empty() ? kEmpty : m_files[m_index];
 }
 
+const std::wstring& FolderNavigator::selected() const
+{
+    return m_missing.empty() ? current() : m_missing;
+}
+
 const std::wstring& FolderNavigator::next()
 {
-    if (!m_files.empty())
+    // The entry that took the missing file's place has not been shown yet
+    const bool onNext = !m_missing.empty() && SortsBefore(m_missing, current());
+    m_missing.clear();
+    if (!m_files.empty() && !onNext)
         m_index = (m_index + 1) % static_cast<int>(m_files.size());
     return current();
 }
 
 const std::wstring& FolderNavigator::prev()
 {
-    if (!m_files.empty())
+    const bool onPrev = !m_missing.empty() && SortsBefore(current(), m_missing);
+    m_missing.clear();
+    if (!m_files.empty() && !onPrev)
         m_index = (m_index - 1 + static_cast<int>(m_files.size())) % static_cast<int>(m_files.size());
     return current();
 }

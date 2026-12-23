@@ -8,7 +8,7 @@
 class FolderNavigator
 {
 public:
-    explicit FolderNavigator(const std::wstring& filePath);
+    explicit FolderNavigator(const std::wstring& openedPath);
 
     bool                empty()     const { return m_files.empty(); }
     int                 total()     const { return static_cast<int>(m_files.size()); }
@@ -16,7 +16,8 @@ public:
     const std::wstring& directory() const { return m_directory; }
 
     // Dizini yeniden tara; mevcut konumu korur, silinmişse en yakın dosyaya geçer.
-    std::wstring refresh();
+    // keepMissing: silinen dosya ekranda kalıyorsa seçili sayılır; next/prev onun komşusuna gider.
+    std::wstring refresh(bool keepMissing = false);
 
     const std::wstring& peek_next()             const;
     const std::wstring& peek_prev()             const;
@@ -25,11 +26,13 @@ public:
 
     const std::wstring& jump(int offset);
     const std::wstring& current() const;
+    const std::wstring& selected() const;  // ekrandaki dosya: diskten silinmiş olsa da
     const std::wstring& next();
     const std::wstring& prev();
 
 private:
     std::vector<std::wstring> m_files;
     int                       m_index = 0;
+    std::wstring              m_missing;
     std::wstring              m_directory;
 };

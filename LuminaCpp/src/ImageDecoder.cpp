@@ -857,6 +857,7 @@ static void BoxShrink(const std::vector<uint8_t>& src, UINT w, UINT h, UINT n, A
 static bool DecodeAnimatedGif(const std::wstring& path, DecodeOutput& out)
 {
     constexpr uint64_t kMaxFrameBytes = 512ull << 20;  // all frames together, longer animations are scaled down
+    constexpr uint64_t kMaxWork = 1500ull * 1000 * 1000;  // pixels touched, about 10 s; a tiny file can ask for hours
 
     IWICImagingFactory* wic = nullptr;
     IWICBitmapDecoder* decoder = nullptr;
@@ -884,6 +885,7 @@ static bool DecodeAnimatedGif(const std::wstring& path, DecodeOutput& out)
 
     std::vector<AnimFrame> frames;
     std::vector<uint8_t> canvas, before, patch;
+    uint64_t work = 0;
     for (UINT i = 0; i < count; ++i)
     {
         IWICBitmapFrameDecode* frame = nullptr;
@@ -908,7 +910,7 @@ static bool DecodeAnimatedGif(const std::wstring& path, DecodeOutput& out)
             canvasW = (std::max)(canvasW, left + w);
             canvasH = (std::max)(canvasH, top + h);
             const uint64_t canvasBytes = static_cast<uint64_t>(canvasW) * canvasH * 4;
-            if (canvasBytes == 0 || canvasBytes > kMaxFrameBytes) hr = E_FAIL;
+            if (canvasBytes == 0 || canvasBytes > kMaxFrameBytes || canvasBytes / 4 * count > kMaxWork) hr = E_FAIL;
             else
             {
                 while (static_cast<uint64_t>((canvasW + shrink - 1) / shrink) * ((canvasH + shrink - 1) / shrink) * 4 * count
@@ -918,7 +920,8 @@ static bool DecodeAnimatedGif(const std::wstring& path, DecodeOutput& out)
                 canvas.assign(static_cast<size_t>(canvasBytes), 0);
             }
         }
-        if (SUCCEEDED(hr) && static_cast<uint64_t>(w) * h * 4 > kMaxFrameBytes) hr = E_FAIL;
+        work += static_cast<uint64_t>(w) * h;
+        if (SUCCEEDED(hr) && (static_cast<uint64_t>(w) * h * 4 > kMaxFrameBytes || work > kMaxWork)) hr = E_FAIL;
         if (SUCCEEDED(hr)) hr = wic->CreateFormatConverter(&conv);
         if (SUCCEEDED(hr))
             hr = conv->Initialize(frame, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0.0,

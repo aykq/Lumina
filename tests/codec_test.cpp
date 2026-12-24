@@ -325,6 +325,14 @@ TEST("a GIF cut off in its last image still opens")
         if (cut < 24) CHECK(looks.size() >= 2 && looks[0] == "00" && looks[1] == "11");  // one image is 23 bytes, plus the trailer
     }
 }
+TEST("a small GIF that asks for hours of work opens as a still picture")
+{
+    DecodeOutput out;
+    const auto start = GetTickCount64();
+    CHECK(Play(8000, 8000, std::vector<GifFrame>(3000, { 0, 0, 1, 1, 5, 3, "1" }), out).empty());
+    CHECK(!out.pixels.empty());
+    CHECK(GetTickCount64() - start < 5000);
+}
 TEST("frames shrink by whole blocks and edges keep their own average")
 {
     AnimFrame f;

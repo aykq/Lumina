@@ -77,6 +77,7 @@ static LARGE_INTEGER      g_qpcFreq             = {};
 static LARGE_INTEGER      g_panelAnimLastTime   = {};
 static LARGE_INTEGER      g_zoomAnimLastTime    = {};
 static LARGE_INTEGER      g_stripAnimLastTime   = {};
+static double             g_animDueMs           = 0.0;
 static LARGE_INTEGER      g_indexFadeLastTime   = {};
 static LARGE_INTEGER      g_zoomFadeLastTime           = {};
 static LARGE_INTEGER      g_editToolbarFadeLastTime    = {};
@@ -786,6 +787,22 @@ static void ResetIndexIdleTimer(HWND hwnd)
 
 // --- Decode sonucu uygulama + prefetch tetikleyici ---
 
+static double NowMs()
+{
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return t.QuadPart * 1000.0 / g_qpcFreq.QuadPart;
+}
+
+// SetTimer rounds up to ~15.6 ms ticks; restarting from "now" on every frame would add that up and slow playback.
+static UINT AdvanceAnimation(double nowMs)
+{
+    if (nowMs - g_animDueMs > 1000.0) g_animDueMs = nowMs;
+    do g_animDueMs += (std::max)(10, g_renderer->AdvanceFrame());
+    while (g_animDueMs <= nowMs);
+    return static_cast<UINT>(std::ceil(g_animDueMs - nowMs));
+}
+
 // Decode sonucunu renderer'a ve g_imageInfo'ya uygular (UI thread'de çağrılır).
 static void ApplyDecodeResult(HWND hwnd, DecodeResult* result)
 {
@@ -799,6 +816,7 @@ static void ApplyDecodeResult(HWND hwnd, DecodeResult* result)
             g_renderer->ClearImage();
             g_renderer->LoadAnimationFrames(result->frames);
             int firstDur = g_renderer->GetCurrentFrameDuration();
+            g_animDueMs = NowMs() + firstDur;
             SetTimer(hwnd, kAnimTimerID, static_cast<UINT>(firstDur), nullptr);
         }
         else if (!result->pixels.empty())
@@ -2649,8 +2667,7 @@ static void Timer_Anim(HWND hwnd)
     KillTimer(hwnd, kAnimTimerID);
     if (g_renderer && g_renderer->IsAnimated())
     {
-        int nextDur = g_renderer->AdvanceFrame();
-        SetTimer(hwnd, kAnimTimerID, static_cast<UINT>(nextDur), nullptr);
+        SetTimer(hwnd, kAnimTimerID, AdvanceAnimation(NowMs()), nullptr);
         InvalidateRect(hwnd, nullptr, FALSE);
     }
 }

@@ -755,6 +755,34 @@ TEST("a saved window that is tiny or off every screen is not restored")
     CHECK(!load(-30000, -30000, 800, 600));
 }
 
+// Plays for a minute with a timer that only fires on 15.625 ms ticks; returns the average time per frame.
+static double PlayedFrameMs(int frameMs)
+{
+    g_frameMs = frameMs;
+    g_framesAdvanced = 0;
+    g_animDueMs = frameMs;
+    double now = 0, wait = frameMs;
+    while (now < 60000)
+    {
+        now = std::ceil((now + wait) / 15.625) * 15.625;
+        wait = AdvanceAnimation(now);
+    }
+    return now / g_framesAdvanced;
+}
+TEST("animations keep their own speed on a coarse timer")
+{
+    for (int ms : { 10, 20, 30, 40, 80, 100, 500 })
+        CHECK(std::abs(PlayedFrameMs(ms) - ms) < ms * 0.01);
+}
+TEST("a stalled animation resumes without racing through the missed frames")
+{
+    g_frameMs = 40;
+    g_framesAdvanced = 0;
+    g_animDueMs = 40;
+    CHECK(AdvanceAnimation(60000) == 40);
+    CHECK(g_framesAdvanced == 1);
+}
+
 int main()
 {
     g_renderer = new Renderer(nullptr);

@@ -20,7 +20,7 @@ Lumina is a native Windows photo viewer built with C++23, Win32, and Direct2D. I
 
 - **Instant startup**: <10 ms launch, no splash screen, no runtime overhead
 - **GPU rendering**: Direct2D zero-copy display; zoom and pan never touch the CPU
-- **Wide format support**: see table below, including animated WebP, JXL, AVIF, and GIF
+- **Wide format support**: see table below, including animated WebP, JXL, and AVIF
 - **EXIF metadata panel**: camera model, lens, shutter speed, aperture, ISO, GPS coordinates
 - **OpenStreetMap preview**: inline map tile rendering for geotagged photos, click to open Google Maps
 - **Prefetch cache**: ±8-photo lookahead for instant folder navigation
@@ -37,11 +37,11 @@ Lumina is a native Windows photo viewer built with C++23, Win32, and Direct2D. I
 | JPEG | `.jpg` `.jpeg` | ❌ | ✅ |
 | PNG | `.png` | ❌ | ✅ |
 | BMP | `.bmp` | ❌ | ❌ |
-| GIF | `.gif` | ✅ | ❌ |
+| GIF | `.gif` | ❌ | ❌ |
 | TIFF | `.tif` `.tiff` | ❌ | ✅ |
 | ICO | `.ico` | ❌ | ❌ |
 | WebP | `.webp` | ✅ | ✅ |
-| HEIC / HEIF | `.heic` `.heif` | ✅ | ✅ |
+| HEIC / HEIF | `.heic` `.heif` | ❌ | ✅ |
 | JPEG XL | `.jxl` | ✅ | ✅ |
 | AVIF | `.avif` | ✅ | ✅ |
 

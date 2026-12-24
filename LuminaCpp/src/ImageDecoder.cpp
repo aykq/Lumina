@@ -815,6 +815,158 @@ static bool DecodeWithWIC(const std::wstring& path, DecodeOutput& out)
     return !out.pixels.empty();
 }
 
+// ─── Animated GIF ────────────────────────────────────────────────────────────
+
+static UINT WicQueryUInt(IWICMetadataQueryReader* r, const wchar_t* q)
+{
+    if (!r) return 0;
+    PROPVARIANT pv;
+    PropVariantInit(&pv);
+    UINT v = 0;
+    if (SUCCEEDED(r->GetMetadataByName(q, &pv)))
+    {
+        if (pv.vt == VT_UI1)      v = pv.bVal;
+        else if (pv.vt == VT_UI2) v = pv.uiVal;
+    }
+    PropVariantClear(&pv);
+    return v;
+}
+
+// n x n pixels become one; edge blocks are averaged over the pixels they really have.
+static void BoxShrink(const std::vector<uint8_t>& src, UINT w, UINT h, UINT n, AnimFrame& dst)
+{
+    dst.width  = (w + n - 1) / n;
+    dst.height = (h + n - 1) / n;
+    dst.pixels.resize(static_cast<size_t>(dst.width) * dst.height * 4);
+    for (UINT y = 0; y < dst.height; ++y)
+        for (UINT x = 0; x < dst.width; ++x)
+        {
+            const UINT x1 = (std::min)(w, (x + 1) * n), y1 = (std::min)(h, (y + 1) * n);
+            UINT sum[4] = {}, count = 0;
+            for (UINT sy = y * n; sy < y1; ++sy)
+                for (UINT sx = x * n; sx < x1; ++sx, ++count)
+                    for (int c = 0; c < 4; ++c)
+                        sum[c] += src[(static_cast<size_t>(sy) * w + sx) * 4 + c];
+            for (int c = 0; c < 4; ++c)
+                dst.pixels[(static_cast<size_t>(y) * dst.width + x) * 4 + c] = static_cast<uint8_t>((sum[c] + count / 2) / count);
+        }
+}
+
+// WIC returns each GIF frame as stored: a patch with an offset. This draws them onto the full canvas.
+// False for a single image; the caller then takes the still path.
+static bool DecodeAnimatedGif(const std::wstring& path, DecodeOutput& out)
+{
+    constexpr uint64_t kMaxFrameBytes = 512ull << 20;  // all frames together, longer animations are scaled down
+
+    IWICImagingFactory* wic = nullptr;
+    IWICBitmapDecoder* decoder = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))))
+        return false;
+    UINT count = 0;
+    if (FAILED(wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder))
+        || FAILED(decoder->GetFrameCount(&count)) || count < 2)
+    {
+        if (decoder) decoder->Release();
+        wic->Release();
+        return false;
+    }
+
+    UINT canvasW = 0, canvasH = 0, shrink = 1;
+    {
+        IWICMetadataQueryReader* meta = nullptr;
+        if (SUCCEEDED(decoder->GetMetadataQueryReader(&meta)))
+        {
+            canvasW = WicQueryUInt(meta, L"/logscrdesc/Width");
+            canvasH = WicQueryUInt(meta, L"/logscrdesc/Height");
+            meta->Release();
+        }
+    }
+
+    std::vector<AnimFrame> frames;
+    std::vector<uint8_t> canvas, before, patch;
+    for (UINT i = 0; i < count; ++i)
+    {
+        IWICBitmapFrameDecode* frame = nullptr;
+        if (FAILED(decoder->GetFrame(i, &frame))) break;
+
+        UINT left = 0, top = 0, delay = 0, disposal = 0;
+        IWICMetadataQueryReader* meta = nullptr;
+        if (SUCCEEDED(frame->GetMetadataQueryReader(&meta)))
+        {
+            left     = WicQueryUInt(meta, L"/imgdesc/Left");
+            top      = WicQueryUInt(meta, L"/imgdesc/Top");
+            delay    = WicQueryUInt(meta, L"/grctlext/Delay");
+            disposal = WicQueryUInt(meta, L"/grctlext/Disposal");
+            meta->Release();
+        }
+
+        UINT w = 0, h = 0;
+        IWICFormatConverter* conv = nullptr;
+        HRESULT hr = frame->GetSize(&w, &h);
+        if (SUCCEEDED(hr) && i == 0)
+        {
+            canvasW = (std::max)(canvasW, left + w);
+            canvasH = (std::max)(canvasH, top + h);
+            const uint64_t canvasBytes = static_cast<uint64_t>(canvasW) * canvasH * 4;
+            if (canvasBytes == 0 || canvasBytes > kMaxFrameBytes) hr = E_FAIL;
+            else
+            {
+                while (static_cast<uint64_t>((canvasW + shrink - 1) / shrink) * ((canvasH + shrink - 1) / shrink) * 4 * count
+                           > kMaxFrameBytes
+                       && (shrink < canvasW || shrink < canvasH))
+                    ++shrink;
+                canvas.assign(static_cast<size_t>(canvasBytes), 0);
+            }
+        }
+        if (SUCCEEDED(hr) && static_cast<uint64_t>(w) * h * 4 > kMaxFrameBytes) hr = E_FAIL;
+        if (SUCCEEDED(hr)) hr = wic->CreateFormatConverter(&conv);
+        if (SUCCEEDED(hr))
+            hr = conv->Initialize(frame, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0.0,
+                                  WICBitmapPaletteTypeCustom);
+        if (SUCCEEDED(hr))
+        {
+            patch.resize(static_cast<size_t>(w) * h * 4);
+            hr = conv->CopyPixels(nullptr, w * 4, static_cast<UINT>(patch.size()), patch.data());
+        }
+        if (conv) conv->Release();
+        frame->Release();
+        if (FAILED(hr)) break;  // a damaged tail still leaves the frames before it
+
+        if (disposal == 3) before = canvas;
+        const UINT x1 = (std::min)(canvasW, left + w), y1 = (std::min)(canvasH, top + h);
+        for (UINT y = top; y < y1; ++y)
+            for (UINT x = left; x < x1; ++x)
+            {
+                const uint8_t* s = &patch[(static_cast<size_t>(y - top) * w + (x - left)) * 4];
+                if (s[3]) memcpy(&canvas[(static_cast<size_t>(y) * canvasW + x) * 4], s, 4);
+            }
+
+        AnimFrame f;
+        f.durationMs = delay > 1 ? static_cast<int>(delay * 10) : 100;  // browsers play 0 and 10 ms as 100 ms
+        if (shrink > 1) BoxShrink(canvas, canvasW, canvasH, shrink, f);
+        else
+        {
+            f.width  = canvasW;
+            f.height = canvasH;
+            f.pixels = canvas;
+        }
+        frames.push_back(std::move(f));
+
+        if (disposal == 3) canvas.swap(before);
+        else if (disposal == 2 && left < x1)
+            for (UINT y = top; y < y1; ++y)
+                memset(&canvas[(static_cast<size_t>(y) * canvasW + left) * 4], 0, static_cast<size_t>(x1 - left) * 4);
+    }
+    decoder->Release();
+    wic->Release();
+    if (frames.size() < 2) return false;
+
+    out.width  = canvasW;
+    out.height = canvasH;
+    out.frames = std::move(frames);
+    return true;
+}
+
 // ─── WebP decoder (libwebp) ───────────────────────────────────────────────────
 
 static bool DecodeWebP(const std::wstring& path, DecodeOutput& out)
@@ -1736,7 +1888,8 @@ bool DecodeImage(const std::wstring& path, DecodeOutput& out, int maxThreads)
     else if (ext == L"AVIF")
         ok = DecodeAVIF(path, out, maxThreads);
     else
-        ok = DecodeWithWIC(path, out);  // JPEG, PNG, BMP, GIF, TIFF, ICO
+        ok = (ext == L"GIF" && DecodeAnimatedGif(path, out))
+          || DecodeWithWIC(path, out);  // JPEG, PNG, BMP, GIF, TIFF, ICO
 
     return ok;
 }

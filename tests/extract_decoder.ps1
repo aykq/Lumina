@@ -2,7 +2,7 @@ param([string]$Source, [string]$Out)
 $text = [IO.File]::ReadAllText($Source)
 $names = 'ReadFileBytes','PremultiplyBGRA','WicQueryStr','WicQueryStr2','WicQueryRational','WicQueryRational2',
     'WicReadGPSCoord','WicQueryGPSAltitude','ExifOrientationToTransform','WicReadOrientation',
-    'WicReadFrameMeta','DecodeWithWIC','ExtractMetaWIC','UnpremultiplyInPlace','WriteAllBytes','PatchExifOrientation',
+    'WicReadFrameMeta','DecodeWithWIC','WicQueryUInt','BoxShrink','DecodeAnimatedGif','ExtractMetaWIC','UnpremultiplyInPlace','WriteAllBytes','PatchExifOrientation',
     'ReadBE32','NormalizeExifTiff','ExifFromTiffFile','ExtractExifTiff','JpegHasExif','JpegInsertExif','Crc32',
     'PngInsertExif','RewriteFileBytes','ApplyExifToWicFrame','WriteGifPixels','SaveImageWIC','DecodeImage',
     'EncodeToFile','ReplaceWithTemp','CanOverwriteImage','SaveImage'

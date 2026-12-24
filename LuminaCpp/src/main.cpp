@@ -164,6 +164,7 @@ static std::mutex                                       g_cacheMutex;
 static std::unordered_map<std::wstring, DecodeResult*> g_decodeCache;
 static uint64_t                                        g_cacheEpoch = 0;  // a prefetch started before a save may hold the old pixels
 static constexpr size_t                                kCacheMaxSize   = 8;   // ~390MB (12MP × 8)
+static constexpr size_t                                kCacheMaxBytes  = 1ull << 30;  // animations can be far larger than a photo
 static constexpr int                                   kPrefetchRange  = 2;
 
 // --- GPS adres (Photon reverse geocoding) in-process + disk cache ---
@@ -513,6 +514,13 @@ static void ForgetFile(const std::wstring& path)
     });
 }
 
+static size_t DecodedBytes(const DecodeResult& r)
+{
+    size_t n = r.pixels.size();
+    for (const auto& f : r.frames) n += f.pixels.size();
+    return n;
+}
+
 static void CacheDecodeResult(DecodeResult* result, uint64_t epoch)
 {
     std::unordered_set<std::wstring> desired;
@@ -520,25 +528,28 @@ static void CacheDecodeResult(DecodeResult* result, uint64_t epoch)
         std::lock_guard<std::mutex> lk(g_bg.mutex);
         desired = g_bg.desired;
     }
-    DecodeResult* evicted = nullptr;
+    std::vector<DecodeResult*> evicted;
     {
         std::lock_guard<std::mutex> lock(g_cacheMutex);
         if (g_decodeCache.count(result->path) || epoch != g_cacheEpoch)
-            evicted = result;
+            evicted.push_back(result);
         else
         {
-            if (g_decodeCache.size() >= kCacheMaxSize)
+            size_t bytes = DecodedBytes(*result);
+            for (const auto& e : g_decodeCache) bytes += DecodedBytes(*e.second);
+            while (!g_decodeCache.empty() && (g_decodeCache.size() >= kCacheMaxSize || bytes > kCacheMaxBytes))
             {
                 auto it = std::find_if(g_decodeCache.begin(), g_decodeCache.end(),
                     [&](const auto& e) { return !desired.count(e.first); });
                 if (it == g_decodeCache.end()) it = g_decodeCache.begin();
-                evicted = it->second;
+                bytes -= DecodedBytes(*it->second);
+                evicted.push_back(it->second);
                 g_decodeCache.erase(it);
             }
             g_decodeCache[result->path] = result;
         }
     }
-    delete evicted;
+    for (auto* e : evicted) delete e;
 }
 
 // --- Yardımcılar ---

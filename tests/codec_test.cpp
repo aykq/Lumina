@@ -222,14 +222,115 @@ TEST("saving a PNG over itself writes a temp file first instead of truncating th
     REQUIRE(SaveImage(d + L"\\a.png", L"PNG", px.data(), 1, 1, d + L"\\a.png", SaveOptions{}));
     CHECK(ReadAll(d + L"\\witness") == before);
 }
-KNOWN_BUG("an animated GIF decodes as animation")
+TEST("an animated GIF decodes as animation")
 {
     auto p = NewTempDir() + L"\\a.gif";
     WriteImage(p, GUID_ContainerFormatGif, 2, 1, { { 0, 255 }, { 255, 0 } });
     REQUIRE(FrameCount(p) == 2);
     DecodeOutput out;
     REQUIRE(DecodeImage(p, out, 0));
-    CHECK(out.frames.size() == 2);
+    REQUIRE(out.frames.size() == 2);
+    CHECK(out.pixels.empty());
+    CHECK(out.width == 2 && out.height == 1);
+    CHECK(out.frames[0].pixels == Bgra({ 0, 255 }));
+    CHECK(out.frames[1].pixels == Bgra({ 255, 0 }));
+}
+
+struct GifFrame { UINT x, y, w, h; int delay, disposal; std::string px; };  // px: 0 black, 1 white, 2 grey, '.' transparent
+
+// Written by hand: WIC's encoder cannot be trusted to keep offsets, disposal and transparency as given.
+static void WriteGif(const std::wstring& path, UINT w, UINT h, const std::vector<GifFrame>& frames, size_t cut = 0)
+{
+    std::string b = "GIF89a";
+    auto u8 = [&](int v) { b.push_back(char(v)); };
+    auto u16 = [&](int v) { u8(v & 255); u8(v >> 8); };
+    u16(w); u16(h); u8(0x91); u8(0); u8(0);
+    for (int g : { 0, 255, 128, 77 }) { u8(g); u8(g); u8(g); }
+    for (const auto& f : frames)
+    {
+        u8(0x21); u8(0xF9); u8(4); u8(f.disposal << 2 | 1); u16(f.delay); u8(3); u8(0);
+        u8(0x2C); u16(f.x); u16(f.y); u16(f.w); u16(f.h); u8(0);
+        u8(2);
+        std::string data; unsigned acc = 0; int bits = 0;
+        auto code = [&](unsigned c) { acc |= c << bits; bits += 3; while (bits >= 8) { data.push_back(char(acc & 255)); acc >>= 8; bits -= 8; } };
+        for (char c : f.px) { code(4); code(c == '.' ? 3 : c - '0'); }
+        code(5);
+        if (bits) data.push_back(char(acc));
+        for (size_t i = 0; i < data.size(); i += 255) { auto s = data.substr(i, 255); u8(int(s.size())); b += s; }
+        u8(0);
+    }
+    u8(0x3B);
+    b.resize(b.size() - cut);
+    WriteText(path, b);
+}
+// The canvas as text, in the same letters.
+static std::string Look(const AnimFrame& f)
+{
+    std::string s;
+    for (size_t i = 0; i < f.pixels.size(); i += 4)
+        s += f.pixels[i + 3] == 0 ? '.' : f.pixels[i] == 0 ? '0' : f.pixels[i] == 255 ? '1' : f.pixels[i] == 128 ? '2' : '?';
+    return s;
+}
+static std::vector<std::string> Play(UINT w, UINT h, const std::vector<GifFrame>& frames, DecodeOutput& out, size_t cut = 0)
+{
+    auto p = NewTempDir() + L"\\a.gif";
+    WriteGif(p, w, h, frames, cut);
+    std::vector<std::string> looks;
+    if (DecodeImage(p, out, 0)) for (const auto& f : out.frames) looks.push_back(Look(f));
+    return looks;
+}
+using Looks = std::vector<std::string>;
+TEST("a GIF patch is drawn at its offset over the frame before it")
+{
+    DecodeOutput out;
+    CHECK(Play(3, 2, { { 0, 0, 3, 2, 5, 1, "000000" }, { 1, 1, 2, 1, 7, 1, "1." }, { 0, 0, 1, 1, 9, 0, "2" } }, out)
+          == Looks({ "000000", "000010", "200010" }));
+    REQUIRE(out.frames.size() == 3);
+    CHECK(out.width == 3 && out.height == 2 && out.frames[1].width == 3 && out.frames[1].height == 2);
+    CHECK(out.frames[0].durationMs == 50 && out.frames[1].durationMs == 70 && out.frames[2].durationMs == 90);
+}
+TEST("GIF disposal clears only the patch or brings back what was under it")
+{
+    DecodeOutput a, b, c;
+    CHECK(Play(3, 1, { { 0, 0, 3, 1, 5, 1, "000" }, { 1, 0, 1, 1, 5, 2, "1" }, { 2, 0, 1, 1, 5, 1, "2" } }, a) == Looks({ "000", "010", "0.2" }));
+    CHECK(Play(3, 1, { { 0, 0, 3, 1, 5, 1, "000" }, { 1, 0, 1, 1, 5, 3, "1" }, { 2, 0, 1, 1, 5, 1, "2" } }, b) == Looks({ "000", "010", "002" }));
+    CHECK(Play(2, 1, { { 0, 0, 2, 1, 5, 3, "11" }, { 0, 0, 1, 1, 5, 1, "2" } }, c) == Looks({ "11", "2." }));
+}
+TEST("GIF delays of 0 and 10 ms play at 100 ms, 20 ms is kept")
+{
+    DecodeOutput out;
+    Play(1, 1, { { 0, 0, 1, 1, 0, 1, "0" }, { 0, 0, 1, 1, 1, 1, "1" }, { 0, 0, 1, 1, 2, 1, "2" } }, out);
+    REQUIRE(out.frames.size() == 3);
+    CHECK(out.frames[0].durationMs == 100 && out.frames[1].durationMs == 100 && out.frames[2].durationMs == 20);
+}
+TEST("GIF patches that reach outside the canvas are clipped")
+{
+    DecodeOutput out;
+    CHECK(Play(2, 2, { { 0, 0, 2, 2, 5, 1, "0000" }, { 1, 1, 2, 2, 5, 2, "1111" }, { 5, 5, 1, 1, 5, 2, "1" }, { 0, 0, 1, 1, 5, 1, "2" } }, out)
+          == Looks({ "0000", "0001", "000.", "200." }));
+}
+TEST("a GIF with one image stays a still picture")
+{
+    DecodeOutput out;
+    CHECK(Play(2, 1, { { 0, 0, 2, 1, 5, 1, "01" } }, out).empty());
+    CHECK(out.width == 2 && Grey(out) == std::vector<int>({ 0, 255 }));
+}
+TEST("a GIF cut off in its last image still opens")
+{
+    for (size_t cut = 1; cut < 40; ++cut)
+    {
+        DecodeOutput out;
+        auto looks = Play(2, 1, { { 0, 0, 2, 1, 5, 1, "00" }, { 0, 0, 2, 1, 5, 1, "11" }, { 0, 0, 2, 1, 5, 1, "22" } }, out, cut);
+        CHECK(looks.size() >= 2 || !out.pixels.empty());
+        if (cut < 24) CHECK(looks.size() >= 2 && looks[0] == "00" && looks[1] == "11");  // one image is 23 bytes, plus the trailer
+    }
+}
+TEST("frames shrink by whole blocks and edges keep their own average")
+{
+    AnimFrame f;
+    BoxShrink(Bgra({ 0, 100, 40, 100, 200, 60 }), 3, 2, 2, f);
+    CHECK(f.width == 2 && f.height == 1);
+    CHECK(f.pixels == Bgra({ 100, 50 }));
 }
 TEST("saving an edited GIF still produces a GIF")
 {

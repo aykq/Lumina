@@ -20,10 +20,10 @@ Lumina, C++23, Win32 ve Direct2D ile yazılmış yerli bir Windows fotoğraf gö
 
 - **Anlık açılış**: <10 ms başlangıç, splash screen yok, runtime yükü yok
 - **GPU render**: Direct2D sıfır-kopya görüntüleme; zoom ve pan CPU'ya dokunmaz
-- **Geniş format desteği**: aşağıdaki tabloya bakın; animasyonlu WebP, JXL ve AVIF dahil
+- **Geniş format desteği**: aşağıdaki tabloya bakın; animasyonlu GIF, WebP, JXL ve AVIF dahil
 - **EXIF metadata paneli**: kamera modeli, lens, enstantane hızı, diyafram, ISO, GPS koordinatları
 - **OpenStreetMap önizlemesi**: konum etiketli fotoğraflarda satır içi harita; Google Maps bağlantısı
-- **Prefetch cache**: anında klasör gezintisi için ±8 fotoğraf önbelleği
+- **Prefetch cache**: anında klasör gezintisi için ±2 fotoğraf önbelleği
 - **Filmstrip çubuğu**: altta kaydırılabilir küçük resim şeridi (**F** tuşu ile aç/kapat)
 - **Fotoğraf düzenleme**: 90° döndürme, serbest açı ufuk düzeltme, kırpma (serbest + 1:1 / 4:3 / 16:9 / …), yeniden boyutlandırma
 - **Format dönüştürme**: araç çubuğundaki ⇄ butonu bir kopyayı JPEG, PNG, WebP, HEIC, BMP, TIFF, JPEG XL veya AVIF olarak, formata özel kalite ayarıyla kaydeder; EXIF ve GPS bilgileri taşınır, orijinal dosya değişmez
@@ -37,7 +37,7 @@ Lumina, C++23, Win32 ve Direct2D ile yazılmış yerli bir Windows fotoğraf gö
 | JPEG | `.jpg` `.jpeg` | ❌ | ✅ |
 | PNG | `.png` | ❌ | ✅ |
 | BMP | `.bmp` | ❌ | ❌ |
-| GIF | `.gif` | ❌ | ❌ |
+| GIF | `.gif` | ✅ | ❌ |
 | TIFF | `.tif` `.tiff` | ❌ | ✅ |
 | ICO | `.ico` | ❌ | ❌ |
 | WebP | `.webp` | ✅ | ✅ |

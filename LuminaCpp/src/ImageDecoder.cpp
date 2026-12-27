@@ -14,6 +14,7 @@
 #include <webp/encode.h>  // WebPEncodeRGBA (encode)
 #include <webp/mux.h>     // WebPMux (EXIF chunk ekleme)
 #include <libheif/heif.h>
+#include <libheif/heif_tiling.h>
 #include <jxl/decode.h>
 #include <jxl/codestream_header.h>
 #include <jxl/thread_parallel_runner.h>
@@ -1084,9 +1085,8 @@ static bool DecodeWebP(const std::wstring& path, DecodeOutput& out)
 }
 
 // ─── HEIF/HEIC decoder ───────────────────────────────────────────────────────
-// WIC-first: Windows HEIF Image Extensions kuruluysa donanım hızlandırmalı
-// (GPU) decode kullanır. Çoğu Windows 11 sisteminde yüklü gelir; Windows 10'da
-// Microsoft Store'dan ücretsiz kurulabilir. Codec yoksa libheif'e düşülür.
+// Karolu (telefon) fotoğraflar libheif ile paralel çözülür; tek parça ve 10 bit
+// dosyalar Windows HEIF Image Extensions ile. Seçilen yol başarısızsa diğeri denenir.
 
 static bool TryDecodeHEIFWithWIC(const std::wstring& path, DecodeOutput& out)
 {
@@ -1148,39 +1148,60 @@ static int ResolveDecodeThreads(int maxThreads)
 
 static bool ExtractMetaHEIF(const std::wstring& path, DecodeOutput& out, std::vector<uint8_t>* iccOut = nullptr);
 
-static bool DecodeHEIF(const std::wstring& path, DecodeOutput& out, int maxThreads)
+static bool IsTiled8BitHEIF(const std::wstring& path)
 {
-    // WIC-first: donanım hızlandırmalı decode — başarısızsa libheif'e düş
-    if (TryDecodeHEIFWithWIC(path, out))
-    {
-        // Pikseller WIC'ten geldi; EXIF/GPS alanlarını hızlı metadata
-        // extract ile doldur (~10-20ms, piksel decode yok)
-        DecodeOutput metaOnly;
-        std::vector<uint8_t> icc;
-        if (ExtractMetaHEIF(path, metaOnly, &icc))
-        {
-            out.dateTaken    = metaOnly.dateTaken;
-            out.cameraMake   = metaOnly.cameraMake;
-            out.cameraModel  = metaOnly.cameraModel;
-            out.aperture     = metaOnly.aperture;
-            out.shutterSpeed = metaOnly.shutterSpeed;
-            out.iso          = metaOnly.iso;
-            out.gpsLatitude  = metaOnly.gpsLatitude;
-            out.gpsLongitude = metaOnly.gpsLongitude;
-            out.gpsAltitude  = metaOnly.gpsAltitude;
-            out.hasGpsDecimal  = metaOnly.hasGpsDecimal;
-            out.gpsLatDecimal  = metaOnly.gpsLatDecimal;
-            out.gpsLonDecimal  = metaOnly.gpsLonDecimal;
-            out.iccProfileName = metaOnly.iccProfileName;
-        }
-        if (!icc.empty())
-            ApplyIccProfile(out.pixels.data(), out.width, out.height, icc.data(), icc.size(),
-                            ResolveDecodeThreads(maxThreads));
-        PremultiplyBGRA(out.pixels.data(), out.width, out.height);
-        return true;
-    }
+    auto data = ReadFileBytes(path);
+    if (data.empty()) return false;
 
-    // Fallback: libheif + libde265 (yazılım H.265 decode)
+    bool tiled = false;
+    heif_context* ctx = heif_context_alloc();
+    heif_image_handle* handle = nullptr;
+    if (heif_context_read_from_memory_without_copy(ctx, data.data(), data.size(), nullptr).code == heif_error_Ok
+        && heif_context_get_primary_image_handle(ctx, &handle).code == heif_error_Ok)
+    {
+        heif_image_tiling tiling{};
+        tiled = heif_image_handle_get_image_tiling(handle, 1, &tiling).code == heif_error_Ok
+             && tiling.num_columns * tiling.num_rows > 1
+             && heif_image_handle_get_luma_bits_per_pixel(handle) == 8;
+        heif_image_handle_release(handle);
+    }
+    heif_context_free(ctx);
+    return tiled;
+}
+
+static bool DecodeHEIFWithWIC(const std::wstring& path, DecodeOutput& out, int maxThreads)
+{
+    if (!TryDecodeHEIFWithWIC(path, out)) return false;
+
+    // Pikseller WIC'ten geldi; EXIF/GPS alanlarını hızlı metadata
+    // extract ile doldur (~10-20ms, piksel decode yok)
+    DecodeOutput metaOnly;
+    std::vector<uint8_t> icc;
+    if (ExtractMetaHEIF(path, metaOnly, &icc))
+    {
+        out.dateTaken    = metaOnly.dateTaken;
+        out.cameraMake   = metaOnly.cameraMake;
+        out.cameraModel  = metaOnly.cameraModel;
+        out.aperture     = metaOnly.aperture;
+        out.shutterSpeed = metaOnly.shutterSpeed;
+        out.iso          = metaOnly.iso;
+        out.gpsLatitude  = metaOnly.gpsLatitude;
+        out.gpsLongitude = metaOnly.gpsLongitude;
+        out.gpsAltitude  = metaOnly.gpsAltitude;
+        out.hasGpsDecimal  = metaOnly.hasGpsDecimal;
+        out.gpsLatDecimal  = metaOnly.gpsLatDecimal;
+        out.gpsLonDecimal  = metaOnly.gpsLonDecimal;
+        out.iccProfileName = metaOnly.iccProfileName;
+    }
+    if (!icc.empty())
+        ApplyIccProfile(out.pixels.data(), out.width, out.height, icc.data(), icc.size(),
+                        ResolveDecodeThreads(maxThreads));
+    PremultiplyBGRA(out.pixels.data(), out.width, out.height);
+    return true;
+}
+
+static bool DecodeHEIFWithLibheif(const std::wstring& path, DecodeOutput& out, int maxThreads)
+{
     auto data = ReadFileBytes(path);
     if (data.empty()) return false;
 
@@ -1290,7 +1311,16 @@ static bool DecodeHEIF(const std::wstring& path, DecodeOutput& out, int maxThrea
         // ICC yok: tek geçişte RGBA→BGRA + premultiply (daha az bellek bandwith)
         SwapRBAndPremultiply(out.pixels.data(), out.width, out.height);
     }
+    out.format = L"HEIC";
     return true;
+}
+
+static bool DecodeHEIF(const std::wstring& path, DecodeOutput& out, int maxThreads)
+{
+    const bool tiled = IsTiled8BitHEIF(path);
+    if (tiled && DecodeHEIFWithLibheif(path, out, maxThreads)) return true;
+    if (DecodeHEIFWithWIC(path, out, maxThreads)) return true;
+    return !tiled && DecodeHEIFWithLibheif(path, out, maxThreads);
 }
 
 // ─── JXL decoder (libjxl) ────────────────────────────────────────────────────

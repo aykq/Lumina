@@ -149,6 +149,7 @@ static std::atomic<bool> g_blockSave{false};
 struct SaveCall { std::wstring path, format, source; std::vector<uint8_t> pixels; UINT w, h; };
 static std::vector<SaveCall> g_saves;
 static bool g_saveResult = true;
+static std::vector<std::wstring> g_batchSources;
 static bool g_canOverwrite = true;
 static SaveOptions g_saveOpts;
 static JpegRepack g_repack = JpegRepack::None;
@@ -174,6 +175,13 @@ bool SaveImage(const std::wstring& path, const std::wstring& format, const uint8
 {
     g_saveOpts = opts;
     while (g_blockSave) Sleep(1);
+    if (opts.losslessJpeg && !px)
+    {
+        g_batchSources.push_back(NameOf(source));
+        if (NameOf(source).starts_with(L"bad")) return false;
+        WriteText(path, "s");
+        return true;
+    }
     g_saves.push_back({ path, format, source, std::vector<uint8_t>(px, px + size_t(w) * h * 4), w, h });
     return g_saveResult;
 }
@@ -240,6 +248,8 @@ static std::wstring Open(const wchar_t* name, std::initializer_list<const wchar_
     g_repack = JpegRepack::None;
     g_bgStarted = true;  // no prefetch: every photo must arrive through WM_DECODE_DONE
     g_closeAfterSave = false;
+    g_batchRunning = g_batchCancel = false;
+    g_batchSources.clear();
     fake::duringDialog = nullptr;
     g_screen.clear();
     fake::recycled.clear();
@@ -1033,6 +1043,80 @@ TEST("Convert can shrink the copy, never enlarges, and a shrunk JPEG is not repa
     CHECK(g_saves.back().w == 2000 && g_saves.back().h == 1000 && g_saveOpts.losslessJpeg);
     CHECK(g_edit.width == 2000);
     fake::registry.clear();
+}
+static std::wstring StartBatch(std::initializer_list<const wchar_t*> files)
+{
+    enum { JXL = 6 };
+    fake::registry.clear();
+    auto d = Open(*files.begin(), files);
+    g_repack = JpegRepack::ToJxl;
+    DoOpenConvertDialog(nullptr);
+    SelectConvertFormat(JXL);
+    g_viewState.convertWholeFolder = true;
+    return d;
+}
+TEST("a whole folder of JPEGs becomes JXL copies, existing ones and failures are counted")
+{
+    auto d = StartBatch({ L"a.jpg", L"A.jpeg", L"bad.jpg", L"c.JPG", L"n.png" });
+    CHECK(g_viewState.convertFolderJpegs == 4);
+    CreateDirectoryW((d + L"\\JXL").c_str(), nullptr);
+    WriteText(d + L"\\JXL\\c.jxl", "keep");
+    WriteText(d + L"\\a.jpg", "aaaa");
+    g_blockSave = true;
+    Key(VK_RETURN);
+    CHECK(g_batchRunning && !g_viewState.showConvertDialog && fake::title.find(L"Converting") == std::wstring::npos);
+    CHECK(g_viewState.toastText == L"Converting 1 of 4 (Esc to stop)");
+    g_blockSave = false;
+    REQUIRE(Pump(WM_SAVE_DONE));
+    CHECK(!g_batchRunning && !g_isSaving);
+    CHECK(g_batchSources.size() == 3);
+    CHECK(Exists(d + L"\\JXL\\a.jxl") && ReadAll(d + L"\\JXL\\c.jxl") == "keep" && !Exists(d + L"\\JXL\\bad.jxl"));
+    CHECK(Exists(d + L"\\JXL\\A.jpeg.jxl") || Exists(d + L"\\JXL\\a.jpg.jxl"));
+    CHECK(ReadAll(d + L"\\a.jpg") == "aaaa" && Exists(d + L"\\A.jpeg") && Exists(d + L"\\c.JPG"));
+    CHECK(g_viewState.toastText.starts_with(L"2 photos saved in the JXL folder"));
+    CHECK(g_viewState.toastText.ends_with(L"1 already there · 1 could not be converted"));
+    WIN32_FILE_ATTRIBUTE_DATA s{}, t{};
+    GetFileAttributesExW((d + L"\\a.jpg").c_str(), GetFileExInfoStandard, &s);
+    GetFileAttributesExW((d + L"\\JXL\\a.jxl").c_str(), GetFileExInfoStandard, &t);
+    if (Exists(d + L"\\JXL\\A.jpeg.jxl")) CHECK(CompareFileTime(&s.ftLastWriteTime, &t.ftLastWriteTime) == 0);
+    fake::registry.clear();
+}
+TEST("Esc stops a folder conversion after the current photo, closing the window does too")
+{
+    StartBatch({ L"a.jpg", L"b.jpg", L"c.jpg" });
+    g_blockSave = true;
+    Key(VK_RETURN);
+    Sleep(50);
+    Key(VK_ESCAPE);
+    CHECK(fake::destroys == 0 && g_viewState.toastText == L"Stopping…");
+    g_blockSave = false;
+    REQUIRE(Pump(WM_SAVE_DONE));
+    CHECK(g_batchSources.size() == 1 && fake::destroys == 0);
+    CHECK(g_viewState.toastText.starts_with(L"Stopped. 1 photo saved"));
+
+    StartBatch({ L"a.jpg", L"b.jpg", L"c.jpg" });
+    g_blockSave = true;
+    Key(VK_RETURN);
+    Sleep(50);
+    CloseViewer(nullptr);
+    CHECK(fake::destroys == 0);
+    g_blockSave = false;
+    REQUIRE(Pump(WM_SAVE_DONE));
+    CHECK(g_batchSources.size() == 1 && fake::destroys == 1);
+    fake::registry.clear();
+}
+TEST("the folder option is only offered for a lossless JPEG to JXL copy of several photos")
+{
+    StartBatch({ L"a.jpg", L"b.jpg" });
+    CHECK(OffersWholeFolder(g_viewState));
+    g_viewState.convertLosslessJpeg = false;
+    CHECK(!OffersWholeFolder(g_viewState));
+    g_viewState.convertLosslessJpeg = true;
+    SelectConvertFormat(1);
+    CHECK(!OffersWholeFolder(g_viewState));
+    CloseConvertDialog(nullptr);
+    StartBatch({ L"a.jpg", L"n.png" });
+    CHECK(!OffersWholeFolder(g_viewState));
 }
 TEST("save format follows the extension")
 {

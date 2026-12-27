@@ -41,6 +41,7 @@ static constexpr UINT     WM_LOCATION_DONE      = WM_APP + 5;  // Nominatim sonu
 static constexpr UINT     WM_PREVIEW_DONE       = WM_APP + 6;  // HEIC gömülü thumbnail
 static constexpr UINT     WM_SAVE_DONE          = WM_APP + 7;  // arka plan kayıt tamamlandı
 static constexpr UINT     WM_FILE_CHANGED       = WM_APP + 8;  // dizin değişikliği (watcher thread'den)
+static constexpr UINT     WM_BATCH_PROGRESS     = WM_APP + 9;
 static constexpr UINT_PTR kZoomIndicatorTimerID = 1;
 static constexpr UINT_PTR kPanelAnimTimerID     = 2;
 static constexpr UINT_PTR kAnimTimerID          = 3;
@@ -139,8 +140,19 @@ static EditState g_edit;
 static std::atomic<bool> g_isSaving{false};  // arka plan kayıt devam ediyor mu
 static bool g_closeAfterSave = false;
 
+struct BatchTotals
+{
+    int     saved = 0, existing = 0, failed = 0;
+    bool    stopped = false;
+    int64_t bytesBefore = 0, bytesAfter = 0;
+};
+static std::atomic<bool> g_batchRunning{false};  // g_isSaving is set as well
+static std::atomic<bool> g_batchCancel{false};
+
 struct SaveDoneResult
 {
+    bool         isBatch   = false;
+    BatchTotals  batch;
     bool         success   = false;
     bool         isSaveAs  = false;
     bool         isRepack  = false;  // lossless JPEG <-> JXL
@@ -2532,6 +2544,8 @@ static void SelectConvertFormat(int format)
     g_viewState.convertQuality = g_convertQuality[format];
 }
 
+static bool IsJpegPath(const std::wstring& path);
+
 static bool IsModalOpen()
 {
     return g_viewState.showResizeDialog || g_viewState.showRotateFreeDialog
@@ -2554,6 +2568,10 @@ static void DoOpenConvertDialog(HWND hwnd)
     LoadConvertSettings();
     g_viewState.convertHasAlpha      = hasAlpha;
     g_viewState.convertSize          = 0;
+    g_viewState.convertWholeFolder   = false;
+    g_viewState.convertFolderJpegs   = 0;
+    if (g_navigator)
+        for (const auto& f : g_navigator->files()) g_viewState.convertFolderJpegs += IsJpegPath(f);
     g_viewState.convertSrcW          = static_cast<int>(g_edit.width);
     g_viewState.convertSrcH          = static_cast<int>(g_edit.height);
     g_viewState.convertDlgHoverBtn   = 0;
@@ -2579,6 +2597,15 @@ static void ConvertDlgAdjust(int btnId)
     constexpr int kStep = 5;
     if (btnId == 3)      g_viewState.convertQuality = max(1,   g_viewState.convertQuality - kStep);
     else if (btnId == 4) g_viewState.convertQuality = min(100, g_viewState.convertQuality + kStep);
+}
+
+static LRESULT On_WM_BATCH_PROGRESS(HWND hwnd, WPARAM done, LPARAM total)
+{
+    if (g_batchRunning.load())
+        ShowToast(hwnd, g_batchCancel.load() ? std::wstring(L"Stopping…")
+            : L"Converting " + std::to_wstring((std::min)(static_cast<LPARAM>(done) + 1, total)) + L" of " + std::to_wstring(total)
+              + L" (Esc to stop)", false);
+    return 0;
 }
 
 static bool ExtMatchesConvertFormat(const std::wstring& ext, const ConvertFormatInfo& fi)
@@ -2638,9 +2665,117 @@ static std::wstring ShowConvertSaveDialog(HWND hwnd, const std::wstring& srcPath
     return corrected;
 }
 
+static bool IsJpegPath(const std::wstring& path)
+{
+    const auto dot = path.rfind(L'.');
+    return dot != std::wstring::npos && ExtMatchesConvertFormat(path.substr(dot + 1), kConvertFormats[0]);
+}
+
+struct BatchItem { std::wstring source, target; };
+
+// a.jpg becomes a.jxl; if a.jpeg is there too it becomes a.jpeg.jxl, the same on every run
+static std::vector<BatchItem> PlanJpegBatch(const std::vector<std::wstring>& files, const std::wstring& outDir)
+{
+    std::vector<BatchItem> plan;
+    std::unordered_set<std::wstring> taken;
+    for (const auto& f : files)
+    {
+        if (!IsJpegPath(f)) continue;
+        const std::wstring name = f.substr(f.find_last_of(L"\\/") + 1);
+        auto key = [](std::wstring s) { CharLowerW(s.data()); return s; };
+        std::wstring out = name.substr(0, name.rfind(L'.')) + L".jxl";
+        if (!taken.insert(key(out)).second) taken.insert(key(out = name + L".jxl"));
+        plan.push_back({ f, outDir + L"\\" + out });
+    }
+    return plan;
+}
+
+static int64_t FileSizeOf(const std::wstring& path)
+{
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) return 0;
+    return (static_cast<int64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+}
+
+static void CopyFileTimes(const std::wstring& from, const std::wstring& to)
+{
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(from.c_str(), GetFileExInfoStandard, &fad)) return;
+    HANDLE h = CreateFileW(to.c_str(), FILE_WRITE_ATTRIBUTES, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    SetFileTime(h, &fad.ftCreationTime, nullptr, &fad.ftLastWriteTime);
+    CloseHandle(h);
+}
+
+static std::wstring BatchSummary(const BatchTotals& t)
+{
+    std::wstring s = t.stopped ? L"Stopped. " : L"";
+    if (t.saved)
+    {
+        s += std::to_wstring(t.saved) + (t.saved == 1 ? L" photo" : L" photos") + L" saved in the JXL folder";
+        if (t.bytesBefore > t.bytesAfter)
+            s += L", " + std::to_wstring((t.bytesBefore - t.bytesAfter) * 100 / t.bytesBefore) + L"% smaller";
+    }
+    else s += L"Nothing converted";
+    if (t.existing) s += L" · " + std::to_wstring(t.existing) + L" already there";
+    if (t.failed)   s += L" · " + std::to_wstring(t.failed) + L" could not be converted";
+    return s;
+}
+
+static void ConvertFolder(HWND hwnd)
+{
+    const std::wstring outDir = g_navigator->directory() + L"\\JXL";
+    auto plan = PlanJpegBatch(g_navigator->files(), outDir);
+    SaveConvertSettings();
+    CloseConvertDialog(hwnd);
+    CreateDirectoryW(outDir.c_str(), nullptr);
+    const DWORD attr = GetFileAttributesW(outDir.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY))
+    {
+        ShowToast(hwnd, L"The JXL folder could not be created here", true);
+        return;
+    }
+
+    g_batchCancel.store(false);
+    g_batchRunning.store(true);
+    g_isSaving.store(true);
+    On_WM_BATCH_PROGRESS(hwnd, 0, static_cast<LPARAM>(plan.size()));
+    std::thread([hwnd, plan = std::move(plan)] {
+        CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        auto* r    = new SaveDoneResult();
+        r->isBatch = r->success = true;
+        BatchTotals& t = r->batch;
+        SaveOptions opts;
+        opts.losslessJpeg = true;
+        for (size_t i = 0; i < plan.size(); ++i)
+        {
+            if (g_batchCancel.load()) { t.stopped = true; break; }
+            const auto& [source, target] = plan[i];
+            if (GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES) ++t.existing;
+            else if (DetectJpegRepack(source) == JpegRepack::ToJxl
+                     && SaveImage(target, L"JXL", nullptr, 0, 0, source, opts))
+            {
+                CopyFileTimes(source, target);
+                ++t.saved;
+                t.bytesBefore += FileSizeOf(source);
+                t.bytesAfter  += FileSizeOf(target);
+            }
+            else ++t.failed;
+            PostMessage(hwnd, WM_BATCH_PROGRESS, i + 1, static_cast<LPARAM>(plan.size()));
+        }
+        CoUninitialize();
+        PostMessage(hwnd, WM_SAVE_DONE, 0, reinterpret_cast<LPARAM>(r));
+    }).detach();
+}
+
 static void DoConvertConfirmed(HWND hwnd)
 {
     if (g_edit.pixels.empty() || g_isSaving.load()) return;
+    if (OffersWholeFolder(g_viewState) && g_viewState.convertWholeFolder && g_navigator)
+    {
+        ConvertFolder(hwnd);
+        return;
+    }
 
     const ConvertFormatInfo& fi = kConvertFormats[g_viewState.convertFormat];
     // The dialog pumps messages: the folder watcher can move the view to another photo meanwhile
@@ -3275,6 +3410,7 @@ static LRESULT On_WM_CHAR(HWND hwnd, WPARAM ch)
 
 static void CloseViewer(HWND hwnd)
 {
+    g_batchCancel.store(true);
     if (g_isSaving.load()) g_closeAfterSave = true;
     else                   DestroyWindow(hwnd);
 }
@@ -3292,7 +3428,12 @@ static LRESULT On_WM_KEYDOWN(HWND hwnd, WPARAM wParam)
     switch (wParam)
     {
     case VK_ESCAPE:
-        if (g_fullScreen.active) ToggleFullScreen(hwnd);
+        if (g_batchRunning.load())
+        {
+            g_batchCancel.store(true);
+            ShowToast(hwnd, L"Stopping…", false);
+        }
+        else if (g_fullScreen.active) ToggleFullScreen(hwnd);
         else                     CloseViewer(hwnd);
         break;
     case VK_F11:
@@ -3506,6 +3647,7 @@ static int HitTestConvertDlg(float mx, float my)
     if (inR(mx, my, g_renderer->GetConvertDlgIncRect()))      return 4;
     if (inR(mx, my, g_renderer->GetConvertDlgLosslessRect())) return 5;
     if (inR(mx, my, g_renderer->GetConvertDlgBgRect()))       return 6;
+    if (inR(mx, my, g_renderer->GetConvertDlgFolderRect()))   return 7;
     for (int i = 0; i < kConvertFormatCount; ++i)
         if (inR(mx, my, g_renderer->GetConvertDlgFormatRect(i))) return 10 + i;
     for (int i = 0; i < kConvertSizeCount; ++i)
@@ -4254,6 +4396,7 @@ static LRESULT LBUp_ConvertDlg(HWND hwnd, float mx, float my)
             lossless = !lossless;
         }
         else if (pressed == 6)                 g_viewState.convertFlattenBlack = !g_viewState.convertFlattenBlack;
+        else if (pressed == 7)                 g_viewState.convertWholeFolder = !g_viewState.convertWholeFolder;
         else if (pressed >= 10 && pressed < 10 + kConvertFormatCount)
         {
             SelectConvertFormat(pressed - 10);
@@ -4877,12 +5020,20 @@ static LRESULT On_WM_SAVE_DONE(HWND hwnd, LPARAM lParam)
 {
     auto* r = reinterpret_cast<SaveDoneResult*>(lParam);
     g_isSaving.store(false);
+    g_batchRunning.store(false);
     const bool close = g_closeAfterSave && r->success;
     g_closeAfterSave = false;
     if (close)
     {
         delete r;
         DestroyWindow(hwnd);
+        return 0;
+    }
+    if (r->isBatch)
+    {
+        ShowToast(hwnd, BatchSummary(r->batch), true);
+        SetTimer(hwnd, kToastTimerID, 8000, nullptr);
+        delete r;
         return 0;
     }
     if (r->success) ForgetFile(r->savedPath);
@@ -5259,6 +5410,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     case WM_SAVE_DONE:
         return On_WM_SAVE_DONE(hwnd, lParam);
 
+    case WM_BATCH_PROGRESS:
+        return On_WM_BATCH_PROGRESS(hwnd, wParam, lParam);
+
     case WM_DECODE_DONE:
         return On_WM_DECODE_DONE(hwnd, lParam);
 
@@ -5287,7 +5441,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         return 0;
 
     case WM_QUERYENDSESSION:
-        return !g_isSaving.load();
+        // A folder conversion only adds finished files, so it may be cut short; a save may not
+        return !g_isSaving.load() || g_batchRunning.load();
 
     case WM_DESTROY:
         return On_WM_DESTROY(hwnd);

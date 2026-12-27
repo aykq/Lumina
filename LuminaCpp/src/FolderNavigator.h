@@ -18,6 +18,7 @@ public:
     int                 total()     const { return static_cast<int>(m_files.size()); }
     int                 index()     const { return m_index; }
     const std::wstring& directory() const { return m_directory; }
+    const std::vector<std::wstring>& files() const { return m_files; }
 
     // Dizini yeniden tara; mevcut konumu korur, silinmişse en yakın dosyaya geçer.
     // keepMissing: silinen dosya ekranda kalıyorsa seçili sayılır; next/prev onun komşusuna gider.

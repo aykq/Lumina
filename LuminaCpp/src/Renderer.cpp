@@ -2033,7 +2033,7 @@ void Renderer::DrawConvertDialog(const ViewState& vs)
      || !m_activeBrush   || !m_saveBtnBrush) return;
 
     m_convertDlgVisible = true;
-    m_convertDlgDecRect = m_convertDlgIncRect = m_convertDlgLosslessRect = m_convertDlgBgRect = {};
+    m_convertDlgDecRect = m_convertDlgIncRect = m_convertDlgLosslessRect = m_convertDlgBgRect = m_convertDlgFolderRect = {};
 
     bool dlayer = (vs.dialogAlpha < 0.99f) && m_dialogLayer;
     if (dlayer)
@@ -2111,6 +2111,7 @@ void Renderer::DrawConvertDialog(const ViewState& vs)
     const bool hasQuality = fi.defaultQuality > 0;
     const bool canRepack = CanRepackJpeg(vs);
     const bool repack    = canRepack && vs.convertLosslessJpeg;
+    const bool folder    = OffersWholeFolder(vs) && vs.convertWholeFolder;
     const bool qualityActive = hasQuality && !(isWebP && vs.convertLossless) && !repack;
 
     const float labelX = dlgLeft + kPadX;
@@ -2164,6 +2165,7 @@ void Renderer::DrawConvertDialog(const ViewState& vs)
     {
         D2D1_RECT_F r = D2D1::RectF(labelX, row1Top, dlgRight - kPadX, row1Top + kRowH);
         const wchar_t* msg = !repack ? L"Lossless: no quality setting."
+            : folder ? L"Smaller copies go to a JXL folder here. Your JPEGs are kept."
             : isJpeg ? L"Restores the original JPEG, byte for byte."
                      : L"Smaller file, same photo. Can be turned back into this JPEG.";
         m_renderTarget->DrawText(msg, static_cast<UINT32>(wcslen(msg)), m_labelFormat, r, m_grayBrush);
@@ -2174,6 +2176,12 @@ void Renderer::DrawConvertDialog(const ViewState& vs)
         DrawLabel(row2Top, L"Mode");
         DrawToggle(m_convertDlgLosslessRect, labelX + labelW + 4.0f, row2Top, 90.0f,
                    L"Lossless", 5, canRepack ? vs.convertLosslessJpeg : vs.convertLossless);
+        if (OffersWholeFolder(vs))
+        {
+            const std::wstring text = L"All " + std::to_wstring(vs.convertFolderJpegs) + L" JPEGs in this folder";
+            const float left = labelX + labelW + 100.0f;
+            DrawToggle(m_convertDlgFolderRect, left, row2Top, dlgRight - kPadX - left, text.c_str(), 7, vs.convertWholeFolder);
+        }
     }
     else if (isJpeg && vs.convertHasAlpha)
     {
@@ -2232,7 +2240,7 @@ void Renderer::DrawConvertDialog(const ViewState& vs)
     };
 
     DrawMainBtn(m_convertDlgCancelRect, btn1L, btn1L + btnW, m_separatorBrush, L"Cancel", 1);
-    DrawMainBtn(m_convertDlgApplyRect,  btn2L, dlgRight - kPadX, m_saveBtnBrush, L"Convert…", 2);
+    DrawMainBtn(m_convertDlgApplyRect,  btn2L, dlgRight - kPadX, m_saveBtnBrush, folder ? L"Convert all" : L"Convert…", 2);
 
     if (dlayer)
         m_renderTarget->PopLayer();

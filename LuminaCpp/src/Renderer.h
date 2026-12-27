@@ -183,7 +183,7 @@ struct ViewState
     int   resizeDlgPressedBtn  = 0;     // basılı buton ID
 
     // Convert dialog button IDs (Renderer rects and main.cpp hit tests must agree):
-    // 1=cancel 2=convert 3=quality- 4=quality+ 5=lossless 6=fill color 10+i=format i 20+i=size i
+    // 1=cancel 2=convert 3=quality- 4=quality+ 5=lossless 6=fill color 7=whole folder 10+i=format i 20+i=size i
     bool  showConvertDialog    = false;
     int   convertFormat        = 0;
     int   convertQuality       = 92;
@@ -193,6 +193,8 @@ struct ViewState
     JpegRepack convertRepack       = JpegRepack::None;  // what the open file allows
     bool       convertLosslessJpeg = true;
     int   convertSize          = 0;      // index into kConvertSizes
+    int   convertFolderJpegs   = 0;
+    bool  convertWholeFolder   = false;
     int   convertSrcW          = 0;
     int   convertSrcH          = 0;
     int   convertDlgHoverBtn   = 0;
@@ -250,6 +252,11 @@ inline bool CanRepackJpeg(const ViewState& vs)
     const wchar_t* fmt = kConvertFormats[vs.convertFormat].format;
     return (vs.convertRepack == JpegRepack::ToJxl   && wcscmp(fmt, L"JXL") == 0)
         || (vs.convertRepack == JpegRepack::FromJxl && wcscmp(fmt, L"JPEG") == 0);
+}
+
+inline bool OffersWholeFolder(const ViewState& vs)
+{
+    return vs.convertRepack == JpegRepack::ToJxl && vs.convertFolderJpegs > 1 && CanRepackJpeg(vs) && vs.convertLosslessJpeg;
 }
 
 // Renderer: Direct2D render target yönetimi + WIC görüntü yükleme
@@ -378,6 +385,7 @@ public:
     D2D1_RECT_F GetConvertDlgIncRect()      const { return m_convertDlgIncRect; }
     D2D1_RECT_F GetConvertDlgLosslessRect() const { return m_convertDlgLosslessRect; }
     D2D1_RECT_F GetConvertDlgBgRect()       const { return m_convertDlgBgRect; }
+    D2D1_RECT_F GetConvertDlgFolderRect()   const { return m_convertDlgFolderRect; }
     D2D1_RECT_F GetConvertDlgFormatRect(int i) const { return m_convertDlgFormatRects[i]; }
     D2D1_RECT_F GetConvertDlgSizeRect(int i)   const { return m_convertDlgSizeRects[i]; }
 
@@ -555,6 +563,7 @@ private:
     D2D1_RECT_F m_convertDlgIncRect        = {};
     D2D1_RECT_F m_convertDlgLosslessRect   = {};
     D2D1_RECT_F m_convertDlgBgRect         = {};
+    D2D1_RECT_F m_convertDlgFolderRect     = {};
     D2D1_RECT_F m_convertDlgFormatRects[kConvertFormatCount] = {};
     D2D1_RECT_F m_convertDlgSizeRects[kConvertSizeCount] = {};
     bool        m_convertDlgVisible        = false;

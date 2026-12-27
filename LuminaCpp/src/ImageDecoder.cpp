@@ -3366,11 +3366,28 @@ static std::vector<uint8_t> JpegFromJxl(const std::vector<uint8_t>& jxl)
     return out;
 }
 
+// JPEG XL can only carry 8-bit Huffman-coded JPEGs with 1 or 3 channels; CMYK has 4
+static bool CanJxlCarryJpeg(const std::vector<uint8_t>& b)
+{
+    size_t p = 2;
+    while (p + 10 <= b.size() && b[p] == 0xFF)
+    {
+        const uint8_t m = b[p + 1];
+        if (m == 0xFF) { ++p; continue; }
+        if (m >= 0xC0 && m <= 0xCF && m != 0xC4 && m != 0xC8 && m != 0xCC)
+            return m <= 0xC2 && b[p + 4] == 8 && (b[p + 9] == 1 || b[p + 9] == 3);
+        if (m == 0xDA || m == 0xD9) break;
+        p += 2 + ((size_t(b[p + 2]) << 8) | b[p + 3]);
+    }
+    return false;
+}
+
 JpegRepack DetectJpegRepack(const std::wstring& path)
 {
     const auto b = ReadFileBytes(path);
     const size_t n = b.size();
-    if (n > 3 && b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF) return JpegRepack::ToJxl;
+    if (n > 3 && b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF)
+        return CanJxlCarryJpeg(b) ? JpegRepack::ToJxl : JpegRepack::None;
     if (n < 12 || memcmp(b.data(), "\0\0\0\x0c" "JXL \r\n\x87\n", 12) != 0) return JpegRepack::None;
 
     for (size_t p = 0; p + 8 <= n;)

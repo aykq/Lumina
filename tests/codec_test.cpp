@@ -208,6 +208,22 @@ TEST("converting JPEG to PNG and back carries the camera tag and leaves the sour
     REQUIRE(SaveImage(d + L"\\c.jpg", L"JPEG", out.pixels.data(), out.width, out.height, d + L"\\b.png", SaveOptions{}));
     CHECK(ReadAll(d + L"\\c.jpg").find("TestCam") != std::string::npos);
 }
+TEST("lossless JXL is offered for color and gray JPEGs, not for CMYK")
+{
+    auto d = NewTempDir();
+    WriteImage(d + L"\\rgb.jpg", GUID_ContainerFormatJpeg, 16, 8, { std::vector<uint8_t>(128, 90) });
+    std::string s = ReadAll(d + L"\\rgb.jpg");
+    CHECK(DetectJpegRepack(d + L"\\rgb.jpg") == JpegRepack::ToJxl);
+    const size_t sof = s.find("\xFF\xC0");
+    REQUIRE(sof != std::string::npos);
+    auto with = [&](size_t at, char v) { auto t = s; t[sof + at] = v; WriteText(d + L"\\x.jpg", t); return DetectJpegRepack(d + L"\\x.jpg"); };
+    CHECK(with(9, 1) == JpegRepack::ToJxl);
+    CHECK(with(9, 4) == JpegRepack::None);
+    CHECK(with(4, 12) == JpegRepack::None);
+    CHECK(with(1, char(0xC9)) == JpegRepack::None);
+    WriteText(d + L"\\x.jpg", s.substr(0, sof + 6));
+    CHECK(DetectJpegRepack(d + L"\\x.jpg") == JpegRepack::None);
+}
 TEST("transparent pixels become white in JPEG, black when asked")
 {
     auto d = NewTempDir();

@@ -5,7 +5,7 @@ $names = 'ReadFileBytes','PremultiplyBGRA','WicQueryStr','WicQueryStr2','WicQuer
     'ResolveDecodeThreads','ReadPngExif','WicReadIccProfile','WicReadFrameMeta','DecodeWithWIC','WicQueryUInt','BoxShrink','DecodeAnimatedGif','ExtractMetaWIC','UnpremultiplyInPlace','WriteAllBytes','PatchExifOrientation',
     'ReadBE32','NormalizeExifTiff','ExifFromTiffFile','ExtractExifTiff','JpegHasExif','JpegInsertExif','Crc32',
     'PngInsertExif','RewriteFileBytes','ApplyExifToWicFrame','WriteGifPixels','SaveImageWIC','DecodeImage',
-    'JpegStripIcc','EncodeToFile','ReplaceWithTemp','CanOverwriteImage','SaveImage'
+    'CanJxlCarryJpeg','DetectJpegRepack','JpegStripIcc','EncodeToFile','ReplaceWithTemp','CanOverwriteImage','SaveImage'
 $parts = foreach ($n in $names) {
     $m = [regex]::Matches($text, "(?m)^(static )?[\w:<>]+[ \*]+$n\([^;{]*\)\s*\{")
     if ($m.Count -ne 1) { throw "expected one definition of $n, found $($m.Count)" }

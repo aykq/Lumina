@@ -1,5 +1,13 @@
 name: Windows installer checks
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: Candidate version (major.minor.patch)
+        required: true
+        type: string
+env:
+  CANDIDATE: ${{ inputs.candidate }}
 permissions:
   contents: read
 jobs:
@@ -17,7 +25,9 @@ jobs:
       - name: Set test version
         id: version
         shell: bash
-        run: echo "VERSION=1.6.0" >> "$GITHUB_OUTPUT"
+        run: |
+          [[ "$CANDIDATE" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          echo "VERSION=$CANDIDATE" >> "$GITHUB_OUTPUT"
 
       - name: Stamp version into exe resource
         shell: pwsh
@@ -79,18 +89,19 @@ jobs:
             -d Version="$ver" `
             -o "installer\output\Lumina-$ver-x64.msi"
 
-      - name: Check clean installation and upgrade from 1.5.3
+      - name: Check clean installation and upgrade from 1.6.1
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $msi = '${{ matrix.package }}' -eq 'msi'
           $suffix = if ($msi) { '.msi' } else { '-Setup.exe' }
-          $old = "Lumina-1.5.3-x64$suffix"
-          gh release download v1.5.3 -p $old -p SHA256SUMS.txt
+          $old = "Lumina-1.6.1-x64$suffix"
+          if ([version]$env:CANDIDATE -le [version]'1.6.1') { throw 'Candidate must exceed 1.6.1' }
+          gh release download v1.6.1 -p $old -p SHA256SUMS.txt
           if ($LASTEXITCODE) { throw 'Download failed' }
           $hash = (Get-FileHash $old).Hash
           if (!(Select-String SHA256SUMS.txt -Pattern "^$hash\s+$([regex]::Escape($old))$")) { throw 'Checksum mismatch' }
-          $candidate = "installer\output\Lumina-1.6.0-x64$suffix"
+          $candidate = "installer\output\Lumina-$env:CANDIDATE-x64$suffix"
           $dir = "$env:ProgramFiles\Lumina"
           function Install-PackageFile($file) {
             $path = (Resolve-Path $file).Path

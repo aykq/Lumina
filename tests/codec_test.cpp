@@ -188,6 +188,52 @@ TEST("JPEG saved over itself keeps the camera tag and is not rotated twice")
     CHECK(again.cameraMake == L"TestCam");
     CHECK(!Exists(p + L".lumtmp"));
 }
+// Exif IFD: ColorSpace = Uncalibrated, 4000 x 3000
+static std::vector<uint8_t> WideGamutExif()
+{
+    return { 'M','M',0,42, 0,0,0,8,  0,1, 0x87,0x69,0,4,0,0,0,1,0,0,0,26, 0,0,0,0,
+             0,3, 0xA0,1,0,3,0,0,0,1,0xFF,0xFF,0,0, 0xA0,2,0,4,0,0,0,1,0,0,0x0F,0xA0, 0xA0,3,0,3,0,0,0,1,0x0B,0xB8,0,0, 0,0,0,0 };
+}
+TEST("a saved copy says sRGB and its own size, whatever the source said")
+{
+    auto d = NewTempDir();
+    WriteImage(d + L"\\plain.jpg", GUID_ContainerFormatJpeg, 16, 8, { std::vector<uint8_t>(128, 90) });
+    const auto text = ReadAll(d + L"\\plain.jpg");
+    std::vector<uint8_t> b(text.begin(), text.end());
+    JpegInsertExif(b, WideGamutExif());
+    WriteText(d + L"\\p3.jpg", std::string(b.begin(), b.end()));
+    DecodeOutput in;
+    REQUIRE(DecodeImage(d + L"\\p3.jpg", in, 0));
+
+    auto tags = [&](const std::wstring& name) {
+        auto t = ExtractExifTiff(name);
+        auto at = [&](size_t o) { return o + 1 < t.size() ? t[o] << 8 | t[o + 1] : -1; };
+        size_t ifd = 0;
+        for (size_t i = 0; i + 1 < t.size(); ++i) if (at(i) == 0xA001) { ifd = i; break; }
+        const bool le = !t.empty() && t[0] == 'I';
+        if (le) for (size_t i = 0; i + 1 < t.size(); ++i) if (t[i] == 1 && t[i + 1] == 0xA0) { ifd = i; break; }
+        std::vector<int> v;
+        for (int i = 0; i < 3 && ifd; ++i)
+        {
+            const size_t e = ifd + i * 12;
+            const bool isLong = (le ? t[e + 2] : t[e + 3]) == 4;
+            v.push_back(le ? t[e + 8] | t[e + 9] << 8 : at(isLong ? e + 10 : e + 8));
+        }
+        return v;
+    };
+    CHECK(tags(d + L"\\p3.jpg") == std::vector<int>({ 0xFFFF, 4000, 3000 }));
+    REQUIRE(SaveImage(d + L"\\a.png", L"PNG", in.pixels.data(), 16, 8, d + L"\\p3.jpg", SaveOptions{}));
+    REQUIRE(SaveImage(d + L"\\b.jpg", L"JPEG", in.pixels.data(), 16, 8, d + L"\\p3.jpg", SaveOptions{}));
+    REQUIRE(SaveImage(d + L"\\c.jpg", L"JPEG", in.pixels.data(), 16, 8, d + L"\\a.png", SaveOptions{}));
+    for (auto n : { L"\\a.png", L"\\b.jpg", L"\\c.jpg" }) CHECK(tags(d + n) == std::vector<int>({ 1, 16, 8 }));
+
+    for (size_t cut = 0; cut < WideGamutExif().size(); ++cut)
+    {
+        auto t = WideGamutExif();
+        t.resize(cut);
+        PatchExifPixelInfo(t.data(), t.size(), 1, 1);
+    }
+}
 TEST("converting JPEG to PNG and back carries the camera tag and leaves the source alone")
 {
     auto d = NewTempDir();

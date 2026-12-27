@@ -2340,6 +2340,37 @@ static void PatchExifOrientation(std::vector<uint8_t>& exif, uint16_t newVal)
     }
 }
 
+// Saved pixels are always sRGB and may have a new size; the copied tags must say the same.
+static void PatchExifPixelInfo(uint8_t* t, size_t n, UINT width, UINT height)
+{
+    if (n < 8) return;
+    const bool le = t[0] == 'I' && t[1] == 'I';
+    if (!le && !(t[0] == 'M' && t[1] == 'M')) return;
+
+    auto get = [&](size_t o, int bytes) {
+        uint32_t v = 0;
+        for (int i = 0; o + bytes <= n && i < bytes; ++i) v |= uint32_t(t[o + i]) << 8 * (le ? i : bytes - 1 - i);
+        return v;
+    };
+    auto put = [&](size_t o, int bytes, uint32_t v) {
+        for (int i = 0; i < bytes; ++i) t[o + i] = uint8_t(v >> 8 * (le ? i : bytes - 1 - i));
+    };
+    auto entries = [&](size_t ifd, auto&& visit) {
+        const uint32_t count = get(ifd, 2);
+        for (uint32_t i = 0; i < count && ifd + 14 + size_t(i) * 12 <= n; ++i) visit(ifd + 2 + size_t(i) * 12);
+    };
+
+    size_t exifIfd = 0;
+    entries(get(4, 4), [&](size_t e) { if (get(e, 2) == 0x8769) exifIfd = get(e + 8, 4); });
+    if (!exifIfd) return;
+    entries(exifIfd, [&](size_t e) {
+        const uint32_t tag = get(e, 2), type = get(e + 2, 2);
+        if (get(e + 4, 4) != 1 || (type != 3 && type != 4)) return;
+        const uint32_t v = tag == 0xA001 ? 1 : tag == 0xA002 ? width : tag == 0xA003 ? height : 0;
+        if (v && (type == 4 || v <= 0xFFFF)) put(e + 8, type == 3 ? 2 : 4, v);
+    });
+}
+
 static uint32_t ReadBE32(const uint8_t* p)
 {
     return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
@@ -2638,6 +2669,19 @@ static bool JpegHasExif(const std::vector<uint8_t>& b)
         p += 2 + len;
     }
     return false;
+}
+
+static void JpegPatchPixelInfo(std::vector<uint8_t>& b, UINT width, UINT height)
+{
+    size_t p = 2;
+    while (p + 4 <= b.size() && b[p] == 0xFF && b[p + 1] != 0xDA)
+    {
+        const size_t len = (size_t(b[p + 2]) << 8) | b[p + 3];
+        if (len < 2 || p + 2 + len > b.size()) return;
+        if (b[p + 1] == 0xE1 && len >= 8 && memcmp(&b[p + 4], "Exif\0\0", 6) == 0)
+            PatchExifPixelInfo(&b[p + 4] + 6, len - 8, width, height);
+        p += 2 + len;
+    }
 }
 
 static void JpegInsertExif(std::vector<uint8_t>& b, const std::vector<uint8_t>& tiff)
@@ -3476,22 +3520,17 @@ static bool SaveImageAVIF(const std::wstring& path, const uint8_t* bgraStraight,
 // ─── Ana kayıt dispatcher ──────────────────────────────────────────────────────
 
 // Pixels are sRGB by now, but WIC copies the source's profile along with its metadata
-static bool JpegStripIcc(std::vector<uint8_t>& b)
+static void JpegStripIcc(std::vector<uint8_t>& b)
 {
-    bool changed = false;
     size_t p = 2;
     while (p + 4 <= b.size() && b[p] == 0xFF && b[p + 1] != 0xDA)
     {
         const size_t len = 2 + ((size_t(b[p + 2]) << 8) | b[p + 3]);
         if (len < 4 || p + len > b.size()) break;
         if (b[p + 1] == 0xE2 && len >= 16 && memcmp(&b[p + 4], "ICC_PROFILE", 12) == 0)
-        {
             b.erase(b.begin() + p, b.begin() + p + len);
-            changed = true;
-        }
         else p += len;
     }
-    return changed;
 }
 
 static bool EncodeToFile(const std::wstring& path, const std::wstring& format,
@@ -3521,7 +3560,8 @@ static bool EncodeToFile(const std::wstring& path, const std::wstring& format,
     }
 
     const uint8_t* px = straight.data();
-    const std::vector<uint8_t> exif = ExtractExifTiff(sourcePath);
+    std::vector<uint8_t> exif = ExtractExifTiff(sourcePath);
+    PatchExifPixelInfo(exif.data(), exif.size(), width, height);
 
     if (format == L"JPEG")
     {
@@ -3538,14 +3578,10 @@ static bool EncodeToFile(const std::wstring& path, const std::wstring& format,
         if (!SaveImageWIC(path, GUID_ContainerFormatJpeg, px, width, height, srcJpeg ? sourcePath : L"", opts.quality)) return false;
         auto bytes = ReadFileBytes(path);
         if (bytes.empty()) return false;
-        bool changed = JpegStripIcc(bytes);
-        if (!exif.empty() && !JpegHasExif(bytes))
-        {
-            JpegInsertExif(bytes, exif);
-            changed = true;
-        }
-        if (changed) return RewriteFileBytes(path, bytes);
-        return true;
+        JpegStripIcc(bytes);
+        if (!exif.empty() && !JpegHasExif(bytes)) JpegInsertExif(bytes, exif);
+        JpegPatchPixelInfo(bytes, width, height);
+        return RewriteFileBytes(path, bytes);
     }
     if (format == L"PNG")
     {

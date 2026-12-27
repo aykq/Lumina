@@ -119,6 +119,10 @@ enum class LocationConsent { NotAsked = 0, Enabled = 1, Disabled = 2 };
 
 // Görüntünün ekrandaki dönüşüm durumu.
 // WndProc fare/klavye olaylarında günceller; Renderer sadece okur.
+// Longest side in pixels; 0 keeps the photo's own size
+inline constexpr int kConvertSizes[] = { 0, 3840, 2560, 1920, 1280 };
+inline constexpr int kConvertSizeCount = static_cast<int>(std::size(kConvertSizes));
+
 struct ViewState
 {
     float zoomFactor        = 1.0f;   // 1.0 = fit-to-window, >1 = yakın, <1 = uzak
@@ -179,7 +183,7 @@ struct ViewState
     int   resizeDlgPressedBtn  = 0;     // basılı buton ID
 
     // Convert dialog button IDs (Renderer rects and main.cpp hit tests must agree):
-    // 1=cancel 2=convert 3=quality- 4=quality+ 5=lossless 6=fill color 10+i=format i
+    // 1=cancel 2=convert 3=quality- 4=quality+ 5=lossless 6=fill color 10+i=format i 20+i=size i
     bool  showConvertDialog    = false;
     int   convertFormat        = 0;
     int   convertQuality       = 92;
@@ -188,6 +192,9 @@ struct ViewState
     bool  convertHasAlpha      = false;
     JpegRepack convertRepack       = JpegRepack::None;  // what the open file allows
     bool       convertLosslessJpeg = true;
+    int   convertSize          = 0;      // index into kConvertSizes
+    int   convertSrcW          = 0;
+    int   convertSrcH          = 0;
     int   convertDlgHoverBtn   = 0;
     int   convertDlgPressedBtn = 0;
     bool  editBtnConvertPressed = false;
@@ -228,8 +235,18 @@ struct ViewState
     float saveBarAlpha     = 0.0f;  // save bar fade-in (0=gizli, 1=tam görünür)
 };
 
+struct ConvertDims { int w, h; };
+inline ConvertDims ConvertOutputSize(const ViewState& vs)
+{
+    const int limit = kConvertSizes[vs.convertSize], longest = (std::max)(vs.convertSrcW, vs.convertSrcH);
+    if (!limit || longest <= limit) return { vs.convertSrcW, vs.convertSrcH };
+    auto scaled = [&](int side) { return (std::max)(1, static_cast<int>((int64_t(side) * limit + longest / 2) / longest)); };
+    return { scaled(vs.convertSrcW), scaled(vs.convertSrcH) };
+}
+
 inline bool CanRepackJpeg(const ViewState& vs)
 {
+    if (ConvertOutputSize(vs).w != vs.convertSrcW || ConvertOutputSize(vs).h != vs.convertSrcH) return false;
     const wchar_t* fmt = kConvertFormats[vs.convertFormat].format;
     return (vs.convertRepack == JpegRepack::ToJxl   && wcscmp(fmt, L"JXL") == 0)
         || (vs.convertRepack == JpegRepack::FromJxl && wcscmp(fmt, L"JPEG") == 0);
@@ -362,6 +379,7 @@ public:
     D2D1_RECT_F GetConvertDlgLosslessRect() const { return m_convertDlgLosslessRect; }
     D2D1_RECT_F GetConvertDlgBgRect()       const { return m_convertDlgBgRect; }
     D2D1_RECT_F GetConvertDlgFormatRect(int i) const { return m_convertDlgFormatRects[i]; }
+    D2D1_RECT_F GetConvertDlgSizeRect(int i)   const { return m_convertDlgSizeRects[i]; }
 
     // Silme onay dialogu buton rect'leri — WndProc hit testi için
     D2D1_RECT_F GetDlgCancelRect() const { return m_dlgCancelRect; }
@@ -538,6 +556,7 @@ private:
     D2D1_RECT_F m_convertDlgLosslessRect   = {};
     D2D1_RECT_F m_convertDlgBgRect         = {};
     D2D1_RECT_F m_convertDlgFormatRects[kConvertFormatCount] = {};
+    D2D1_RECT_F m_convertDlgSizeRects[kConvertSizeCount] = {};
     bool        m_convertDlgVisible        = false;
 
     // Serbest döndürme dialog rect'leri — DrawRotateFreeDialog her çizimde günceller

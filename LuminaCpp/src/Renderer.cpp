@@ -2053,7 +2053,7 @@ void Renderer::DrawConvertDialog(const ViewState& vs)
     }
 
     constexpr float kDlgW   = 500.0f;  // 8 format buttons in one row
-    constexpr float kDlgH   = 252.0f;
+    constexpr float kDlgH   = 292.0f;
     constexpr float kRadii  = 12.0f;
     constexpr float kPadX   = 20.0f;
     constexpr float kPadY   = 20.0f;
@@ -2117,6 +2117,7 @@ void Renderer::DrawConvertDialog(const ViewState& vs)
     const float labelW = 90.0f;
     const float row1Top = dlgTop + 108.0f;
     const float row2Top = dlgTop + 148.0f;
+    const float row3Top = dlgTop + 188.0f;
 
     auto DrawSmallBtn = [&](D2D1_RECT_F& out, float x, float rowTop, const wchar_t* txt, int id) {
         out = D2D1::RectF(x, rowTop + 2.0f, x + kSmBtn, rowTop + 2.0f + kSmBtn);
@@ -2179,6 +2180,30 @@ void Renderer::DrawConvertDialog(const ViewState& vs)
         DrawLabel(row2Top, L"Transparency");
         DrawToggle(m_convertDlgBgRect, labelX + labelW + 4.0f, row2Top, 110.0f,
                    vs.convertFlattenBlack ? L"Black fill" : L"White fill", 6, true);
+    }
+
+    DrawLabel(row3Top, L"Longest side");
+    {
+        const int   longest = max(vs.convertSrcW, vs.convertSrcH);
+        const float gap     = 6.0f;
+        const float left    = labelX + labelW + 4.0f;
+        const float w       = (dlgRight - kPadX - left - gap * (kConvertSizeCount - 1)) / kConvertSizeCount;
+        for (int i = 0; i < kConvertSizeCount; ++i)
+        {
+            const float x = left + i * (w + gap);
+            const std::wstring text = kConvertSizes[i] ? std::to_wstring(kConvertSizes[i]) : L"Original";
+            m_convertDlgSizeRects[i] = {};
+            if (kConvertSizes[i] < longest)
+                DrawToggle(m_convertDlgSizeRects[i], x, row3Top, w, text.c_str(), 20 + i, vs.convertSize == i);
+            else
+                m_renderTarget->DrawText(text.c_str(), static_cast<UINT32>(text.size()), m_btnFormat,
+                    D2D1::RectF(x, row3Top + 2.0f, x + w, row3Top + 2.0f + kSmBtn), m_grayBrush);
+        }
+
+        const ConvertDims out = ConvertOutputSize(vs);
+        const std::wstring dims = std::to_wstring(out.w) + L" × " + std::to_wstring(out.h);
+        m_renderTarget->DrawText(dims.c_str(), static_cast<UINT32>(dims.size()), m_btnFormat,
+            D2D1::RectF(dlgRight - kPadX - 120.0f, dlgTop + kPadY - 4.0f, dlgRight - kPadX, dlgTop + kPadY + 24.0f), m_grayBrush);
     }
 
     const float sepY = dlgBottom - kBtnH - kPadY - 8.0f;

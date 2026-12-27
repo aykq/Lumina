@@ -2186,36 +2186,53 @@ static void DoApplyRotateFree(HWND hwnd)
 
 // ─── Piksel boyutlandırma ─────────────────────────────────────────────────────
 
+// Each output pixel averages everything it covers, so large reductions stay smooth; enlarging is bilinear
 static void ResizePixels(std::vector<uint8_t>& pixels, UINT& w, UINT& h, UINT newW, UINT newH)
 {
     if (newW == 0 || newH == 0 || (newW == w && newH == h)) return;
 
-    std::vector<uint8_t> dst(static_cast<size_t>(newW) * newH * 4);
-    const float scaleX = float(w) / float(newW);
-    const float scaleY = float(h) / float(newH);
+    struct Span { UINT first; std::vector<float> weights; };
+    auto spans = [](UINT in, UINT out) {
+        std::vector<Span> v(out);
+        const double scale = double(in) / out, radius = (std::max)(1.0, scale);
+        for (UINT i = 0; i < out; ++i)
+        {
+            const double center = (i + 0.5) * scale - 0.5;
+            const int lo = (std::max)(0, int(std::ceil(center - radius)));
+            const int hi = (std::min)(int(in) - 1, int(std::floor(center + radius)));
+            double sum = 0;
+            for (int j = lo; j <= hi; ++j) sum += 1.0 - std::abs(j - center) / radius;
+            v[i].first = UINT(lo);
+            for (int j = lo; j <= hi; ++j) v[i].weights.push_back(float((1.0 - std::abs(j - center) / radius) / sum));
+        }
+        return v;
+    };
 
+    const size_t row = size_t(newW) * 4;
+    std::vector<float> wide(row * h);
+    const auto cols = spans(w, newW);
+    for (UINT y = 0; y < h; ++y)
+    {
+        const uint8_t* s = &pixels[size_t(y) * w * 4];
+        float*         d = &wide[y * row];
+        for (const auto& span : cols)
+        {
+            const uint8_t* p = s + size_t(span.first) * 4;
+            float sum[4] = {};
+            for (float k : span.weights) { for (int c = 0; c < 4; ++c) sum[c] += k * p[c]; p += 4; }
+            for (int c = 0; c < 4; ++c) *d++ = sum[c];
+        }
+    }
+
+    std::vector<uint8_t> dst(row * newH);
+    std::vector<float>   line(row);
+    const auto rows = spans(h, newH);
     for (UINT y = 0; y < newH; ++y)
     {
-        for (UINT x = 0; x < newW; ++x)
-        {
-            float srcX = (x + 0.5f) * scaleX - 0.5f;
-            float srcY = (y + 0.5f) * scaleY - 0.5f;
-            int x0 = max(0, int(srcX));
-            int y0 = max(0, int(srcY));
-            int x1 = min(int(w) - 1, x0 + 1);
-            int y1 = min(int(h) - 1, y0 + 1);
-            float fx = srcX - float(x0), fy = srcY - float(y0);
-            for (int c = 0; c < 4; ++c)
-            {
-                float p00 = pixels[(y0 * w + x0) * 4 + c];
-                float p10 = pixels[(y0 * w + x1) * 4 + c];
-                float p01 = pixels[(y1 * w + x0) * 4 + c];
-                float p11 = pixels[(y1 * w + x1) * 4 + c];
-                float val = p00 * (1-fx) * (1-fy) + p10 * fx * (1-fy)
-                          + p01 * (1-fx) * fy     + p11 * fx * fy;
-                dst[(y * newW + x) * 4 + c] = static_cast<uint8_t>(val + 0.5f);
-            }
-        }
+        std::fill(line.begin(), line.end(), 0.0f);
+        const float* s = &wide[rows[y].first * row];
+        for (float k : rows[y].weights) { for (size_t i = 0; i < row; ++i) line[i] += k * s[i]; s += row; }
+        for (size_t i = 0; i < row; ++i) dst[y * row + i] = static_cast<uint8_t>((std::min)(255.0f, line[i] + 0.5f));
     }
     pixels = std::move(dst);
     w = newW;
@@ -2536,6 +2553,9 @@ static void DoOpenConvertDialog(HWND hwnd)
     g_viewState.convertRepack        = g_edit.isDirty ? JpegRepack::None : DetectJpegRepack(g_edit.filePath);
     LoadConvertSettings();
     g_viewState.convertHasAlpha      = hasAlpha;
+    g_viewState.convertSize          = 0;
+    g_viewState.convertSrcW          = static_cast<int>(g_edit.width);
+    g_viewState.convertSrcH          = static_cast<int>(g_edit.height);
     g_viewState.convertDlgHoverBtn   = 0;
     g_viewState.convertDlgPressedBtn = 0;
     g_viewState.showConvertDialog    = true;
@@ -2633,6 +2653,7 @@ static void DoConvertConfirmed(HWND hwnd)
     opts.lossless     = g_viewState.convertLossless && wcscmp(fi.format, L"WebP") == 0;
     opts.flattenBlack = g_viewState.convertFlattenBlack;
     opts.losslessJpeg = CanRepackJpeg(g_viewState) && g_viewState.convertLosslessJpeg;
+    const ConvertDims out = ConvertOutputSize(g_viewState);
 
     const std::wstring target = ShowConvertSaveDialog(hwnd, srcPath, fi);
     if (target.empty()) return;
@@ -2650,8 +2671,9 @@ static void DoConvertConfirmed(HWND hwnd)
     r->origPath  = srcPath;
     r->format    = fi.format;
 
-    std::thread([hwnd, r, pixels = std::move(pixels), w, h, srcPath, opts]() mutable {
+    std::thread([hwnd, r, pixels = std::move(pixels), w, h, out, srcPath, opts]() mutable {
         CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        ResizePixels(pixels, w, h, out.w, out.h);
         r->success = SaveImage(r->savedPath, r->format, pixels.data(), w, h, srcPath, opts);
         CoUninitialize();
         PostMessage(hwnd, WM_SAVE_DONE, 0, reinterpret_cast<LPARAM>(r));
@@ -3486,6 +3508,8 @@ static int HitTestConvertDlg(float mx, float my)
     if (inR(mx, my, g_renderer->GetConvertDlgBgRect()))       return 6;
     for (int i = 0; i < kConvertFormatCount; ++i)
         if (inR(mx, my, g_renderer->GetConvertDlgFormatRect(i))) return 10 + i;
+    for (int i = 0; i < kConvertSizeCount; ++i)
+        if (inR(mx, my, g_renderer->GetConvertDlgSizeRect(i))) return 20 + i;
     return 0;
 }
 
@@ -4233,6 +4257,10 @@ static LRESULT LBUp_ConvertDlg(HWND hwnd, float mx, float my)
         else if (pressed >= 10 && pressed < 10 + kConvertFormatCount)
         {
             SelectConvertFormat(pressed - 10);
+        }
+        else if (pressed >= 20 && pressed < 20 + kConvertSizeCount)
+        {
+            g_viewState.convertSize = pressed - 20;
         }
     }
     InvalidateRect(hwnd, nullptr, FALSE);

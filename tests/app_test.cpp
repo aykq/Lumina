@@ -995,6 +995,45 @@ TEST("resize dialog keeps the aspect ratio and never reaches zero")
     for (int i = 0; i < 60; ++i) ResizeDlgAdjust(nullptr, 7);
     CHECK(g_viewState.resizeW >= 1 && g_viewState.resizeH >= 1);
 }
+TEST("resizing averages what it covers, keeps flat areas flat and stays inside the range")
+{
+    UINT w = 64, h = 64;
+    std::vector<uint8_t> p;
+    for (UINT i = 0; i < w * h; ++i) { const uint8_t v = (i % w + i / w) % 2 ? 255 : 0; p.insert(p.end(), { v, v, v, 255 }); }
+    ResizePixels(p, w, h, 9, 7);
+    CHECK(w == 9 && h == 7 && p.size() == 9 * 7 * 4);
+    for (size_t i = 0; i < p.size(); i += 4) CHECK(p[i] > 110 && p[i] < 145 && p[i + 3] == 255);
+
+    std::vector<uint8_t> e = { 0,0,0,255, 255,255,255,255 };
+    w = 2; h = 1;
+    ResizePixels(e, w, h, 8, 3);
+    CHECK(w == 8 && h == 3 && e[0] == 0 && e[7 * 4] == 255);
+    for (int x = 1; x < 8; ++x) CHECK(e[x * 4] >= e[(x - 1) * 4]);
+}
+TEST("Convert can shrink the copy, never enlarges, and a shrunk JPEG is not repacked")
+{
+    enum { JXL = 6 };
+    fake::registry.clear();
+    auto d = Open(L"a.jpg");
+    g_repack = JpegRepack::ToJxl;
+    g_edit.width = 2000; g_edit.height = 1000;
+    g_edit.pixels.assign(2000 * 1000 * 4, 200);
+    fake::dialogAnswer = d + L"\\out";
+    auto convert = [&](int size) {
+        DoOpenConvertDialog(nullptr);
+        CHECK(g_viewState.convertSize == 0);
+        SelectConvertFormat(JXL);
+        g_viewState.convertSize = size;
+        Key(VK_RETURN);
+        return Pump(WM_SAVE_DONE);
+    };
+    REQUIRE(convert(4));
+    CHECK(g_saves.back().w == 1280 && g_saves.back().h == 640 && !g_saveOpts.losslessJpeg);
+    REQUIRE(convert(1));
+    CHECK(g_saves.back().w == 2000 && g_saves.back().h == 1000 && g_saveOpts.losslessJpeg);
+    CHECK(g_edit.width == 2000);
+    fake::registry.clear();
+}
 TEST("save format follows the extension")
 {
     CHECK(GetFormatFromPath(L"a.TIF") == L"TIFF");

@@ -1447,8 +1447,8 @@ void Renderer::DrawEditToolbar(const ViewState& vs)
         && vs.editToolbarTooltipAlpha > 0.01f)
     {
         static const wchar_t* kTips[]  = { L"Rotate left", L"Rotate right", L"Edit",
-                                            L"Free rotate", L"Resize", L"Crop", L"Convert format" };
-        static const float    kTipWs[] = { 110.0f, 116.0f, 72.0f, 110.0f, 82.0f, 72.0f, 130.0f };
+                                            L"Free rotate", L"Resize", L"Crop", L"Convert (Ctrl+Shift+S)" };
+        static const float    kTipWs[] = { 110.0f, 116.0f, 72.0f, 110.0f, 82.0f, 72.0f, 180.0f };
         const int   tipIdx = vs.editToolbarHoverBtn - 1;
         const float tipW   = kTipWs[tipIdx];
         const float tipH   = 26.0f;

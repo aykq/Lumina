@@ -2655,17 +2655,6 @@ static bool IsSystemDarkMode()
     return value == 0; // 0 = koyu tema
 }
 
-// Popup menus have no documented dark mode; uxtheme ordinal 135 is SetPreferredAppMode since build 18362
-static void AllowDarkMenus()
-{
-    using SetPreferredAppMode = int (WINAPI*)(int);
-    HMODULE ux = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!ux) return;
-    if (GetProcAddress(ux, MAKEINTRESOURCEA(136)))
-        if (auto set = reinterpret_cast<SetPreferredAppMode>(GetProcAddress(ux, MAKEINTRESOURCEA(135))))
-            set(1);  // AllowDark: follow the system theme
-}
-
 static void ApplyTitleBarTheme(HWND hwnd)
 {
     BOOL dark = IsSystemDarkMode() ? TRUE : FALSE;
@@ -3162,39 +3151,6 @@ static LRESULT On_WM_KEYDOWN(HWND hwnd, WPARAM wParam)
             DoOpenConvertDialog(hwnd);
         break;
     }
-    return 0;
-}
-
-static LRESULT On_WM_CONTEXTMENU(HWND hwnd, LPARAM lParam)
-{
-    if (IsModalOpen() || g_isSaving.load() || GetCapture() == hwnd
-        || g_edit.pixels.empty() || g_viewState.editIsAnimated) return 0;
-
-    RECT rc;
-    GetClientRect(hwnd, &rc);
-    rc.right  -= static_cast<LONG>(g_viewState.panelAnimWidth);
-    rc.bottom -= static_cast<LONG>(g_viewState.stripAnimHeight);
-
-    POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
-    if (pt.x == -1 && pt.y == -1)  // Menu key or Shift+F10
-    {
-        pt = { rc.right / 2, rc.bottom / 2 };
-        ClientToScreen(hwnd, &pt);
-    }
-    else
-    {
-        POINT client = pt;
-        ScreenToClient(hwnd, &client);
-        if (!PtInRect(&rc, client)) return 0;
-    }
-
-    constexpr UINT kConvertCmd = 1;
-    HMENU menu = CreatePopupMenu();
-    if (!menu) return 0;
-    AppendMenuW(menu, MF_STRING, kConvertCmd, L"Convert…\tCtrl+Shift+S");
-    const UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr);
-    DestroyMenu(menu);
-    if (cmd == kConvertCmd) DoOpenConvertDialog(hwnd);
     return 0;
 }
 
@@ -5072,9 +5028,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     case WM_KEYDOWN:
         return On_WM_KEYDOWN(hwnd, wParam);
 
-    case WM_CONTEXTMENU:
-        return On_WM_CONTEXTMENU(hwnd, lParam);
-
     case WM_TIMER:
         return On_WM_TIMER(hwnd, wParam);
 
@@ -5142,7 +5095,6 @@ int WINAPI WinMain(
     if (!exeLength || exeLength >= exePath.size()) return 1;
     exePath.resize(exeLength);
     g_portableData = PortableDataDirectory(exePath);
-    AllowDarkMenus();
     LoadSettings();
     LoadLocationCache();
     StartLocationPrefetchThread();

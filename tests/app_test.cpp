@@ -723,6 +723,36 @@ TEST("save format follows the extension")
     CHECK(GetFormatFromPath(L"a.PNG") == L"PNG");
     CHECK(GetFormatFromPath(L"a") == L"JPEG");
 }
+TEST("portable settings and location cache stay beside the executable")
+{
+    auto dir = Open(L"a.jpg");
+    auto exe = dir + L"\\Lumina.exe";
+    CHECK(PortableDataDirectory(exe).empty());
+    WriteText(dir + L"\\portable.flag");
+    g_portableData = PortableDataDirectory(exe);
+    CHECK(g_portableData == dir + L"\\data");
+    fake::registry = {{L"ShowInfoPanel", 0}};
+    g_viewState.showInfoPanel = true;
+    g_viewState.locationConsent = LocationConsent::Disabled;
+    SaveSettings();
+    Settings s(true);
+    s.Set(L"WindowX", -10);
+    int x = 0;
+    CHECK(s.Get(L"WindowX", x) && x == -10);
+    g_viewState = ViewState{};
+    LoadSettings();
+    CHECK(g_viewState.showInfoPanel && g_viewState.locationConsent == LocationConsent::Disabled);
+    CHECK(GetLocationCachePath() == dir + L"\\data\\location_cache.txt");
+    SaveLocationCache();
+    CHECK(GetFileAttributesW(GetLocationCachePath().c_str()) != INVALID_FILE_ATTRIBUTES);
+    g_portableData = dir + L"\\portable.flag";
+    SaveSettings();
+    LoadSettings();
+    CHECK(g_viewState.showInfoPanel);
+    CHECK(fake::registry.size() == 1 && fake::registry.at(L"ShowInfoPanel") == 0);
+    g_portableData.clear();
+}
+
 TEST("settings survive a restart, junk values are ignored")
 {
     fake::registry.clear();

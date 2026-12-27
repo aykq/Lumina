@@ -89,15 +89,7 @@ jobs:
         shell: pwsh
         run: |
           $ver = "${{ steps.version.outputs.VERSION }}"
-          New-Item -ItemType Directory -Force -Path "installer\output" | Out-Null
-          Compress-Archive `
-            -Path "x64\Release\LuminaCpp.exe",
-                  "x64\Release\LuminaShell.dll",
-                  "installer\PORTABLE_README.txt",
-                  "LICENSE",
-                  "THIRD-PARTY-NOTICES.md",
-                  "third-party-licenses" `
-            -DestinationPath "installer\output\Lumina-$ver-x64-Portable.zip"
+          ./installer/build-portable.ps1 -Version $ver
 
       - name: Generate checksums
         shell: pwsh

@@ -73,8 +73,8 @@
     </Component>
 
     <!-- Main executable -->
-    <Component Id="AppExe" Directory="INSTALLFOLDER" Guid="A1B2C3D4-E5F6-4789-A0B1-C2D3E4F5A6B7">
-      <File Id="LuminaCpp" Source="x64\Release\LuminaCpp.exe" KeyPath="yes" />
+    <Component Id="AppExe" Directory="INSTALLFOLDER" Guid="*">
+      <File Id="LuminaExe" Source="x64\Release\Lumina.exe" KeyPath="yes" />
     </Component>
 
     <!-- Shell thumbnail handler DLL + COM registration -->
@@ -114,70 +114,70 @@
 
     <!-- Start Menu shortcut -->
     <Component Id="StartMenuShortcut" Directory="LuminaMenuFolder" Guid="C3D4E5F6-A7B8-4901-C2D3-E4F5A6B7C8D9">
-      <Shortcut Id="StartMenu" Name="Lumina" Target="[INSTALLFOLDER]LuminaCpp.exe" WorkingDirectory="INSTALLFOLDER" />
+      <Shortcut Id="StartMenu" Name="Lumina" Target="[INSTALLFOLDER]Lumina.exe" WorkingDirectory="INSTALLFOLDER" />
       <RemoveFolder Id="RemoveLuminaMenu" Directory="LuminaMenuFolder" On="uninstall" />
       <RegistryValue Root="HKCU" Key="Software\Lumina\Install" Name="StartMenu" Value="1" Type="integer" KeyPath="yes" />
     </Component>
 
     <!-- Desktop shortcut -->
     <Component Id="DesktopShortcut" Directory="DesktopFolder" Guid="D4E5F6A7-B8C9-4012-D3E4-F5A6B7C8D9E0">
-      <Shortcut Id="Desktop" Name="Lumina" Target="[INSTALLFOLDER]LuminaCpp.exe" WorkingDirectory="INSTALLFOLDER" />
+      <Shortcut Id="Desktop" Name="Lumina" Target="[INSTALLFOLDER]Lumina.exe" WorkingDirectory="INSTALLFOLDER" />
       <RegistryValue Root="HKCU" Key="Software\Lumina\Install" Name="Desktop" Value="1" Type="integer" KeyPath="yes" />
     </Component>
 
     <!-- File associations (OpenWithProgids — non-invasive) -->
     <Component Id="FileAssociations" Directory="INSTALLFOLDER" Guid="E5F6A7B8-C9D0-4123-E4F5-A6B7C8D9E0F1">
       <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Lumina.Image.JPG" Value="JPEG Image" Type="string" KeyPath="yes" />
-      <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Lumina.Image.JPG\DefaultIcon" Value="[INSTALLFOLDER]LuminaCpp.exe,0" Type="string" />
-      <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Lumina.Image.JPG\shell\open\command" Value="&quot;[INSTALLFOLDER]LuminaCpp.exe&quot; &quot;%1&quot;" Type="string" />
+      <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Lumina.Image.JPG\DefaultIcon" Value="[INSTALLFOLDER]Lumina.exe,0" Type="string" />
+      <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Lumina.Image.JPG\shell\open\command" Value="&quot;[INSTALLFOLDER]Lumina.exe&quot; &quot;%1&quot;" Type="string" />
       <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\.jpg\OpenWithProgids"  Name="Lumina.Image.JPG"  Value="" Type="string" />
       <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\.jpeg\OpenWithProgids" Name="Lumina.Image.JPG"  Value="" Type="string" />
 
       <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Lumina.Image.PNG" Value="PNG Image" Type="string" />
-      <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Lumina.Image.PNG\DefaultIcon" Value="[INSTALLFOLDER]LuminaCpp.exe,0" Type="string" />
-      <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Lumina.Image.PNG\shell\open\command" Value="&quot;[INSTALLFOLDER]LuminaCpp.exe&quot; &quot;%1&quot;" Type="string" />
+      <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Lumina.Image.PNG\DefaultIcon" Value="[INSTALLFOLDER]Lumina.exe,0" Type="string" />
+      <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Lumina.Image.PNG\shell\open\command" Value="&quot;[INSTALLFOLDER]Lumina.exe&quot; &quot;%1&quot;" Type="string" />
       <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\.png\OpenWithProgids" Name="Lumina.Image.PNG" Value="" Type="string" />
 
       <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Lumina.Image.GIF" Value="GIF Image" Type="string" />
-      <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Lumina.Image.GIF\DefaultIcon" Value="[INSTALLFOLDER]LuminaCpp.exe,0" Type="string" />
-      <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Lumina.Image.GIF\shell\open\command" Value="&quot;[INSTALLFOLDER]LuminaCpp.exe&quot; &quot;%1&quot;" Type="string" />
+      <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Lumina.Image.GIF\DefaultIcon" Value="[INSTALLFOLDER]Lumina.exe,0" Type="string" />
+      <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Lumina.Image.GIF\shell\open\command" Value="&quot;[INSTALLFOLDER]Lumina.exe&quot; &quot;%1&quot;" Type="string" />
       <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\.gif\OpenWithProgids" Name="Lumina.Image.GIF" Value="" Type="string" />
 
       <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Lumina.Image.BMP" Value="Bitmap Image" Type="string" />
-      <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Lumina.Image.BMP\DefaultIcon" Value="[INSTALLFOLDER]LuminaCpp.exe,0" Type="string" />
-      <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Lumina.Image.BMP\shell\open\command" Value="&quot;[INSTALLFOLDER]LuminaCpp.exe&quot; &quot;%1&quot;" Type="string" />
+      <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Lumina.Image.BMP\DefaultIcon" Value="[INSTALLFOLDER]Lumina.exe,0" Type="string" />
+      <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Lumina.Image.BMP\shell\open\command" Value="&quot;[INSTALLFOLDER]Lumina.exe&quot; &quot;%1&quot;" Type="string" />
       <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\.bmp\OpenWithProgids" Name="Lumina.Image.BMP" Value="" Type="string" />
 
       <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Lumina.Image.TIFF" Value="TIFF Image" Type="string" />
-      <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Lumina.Image.TIFF\DefaultIcon" Value="[INSTALLFOLDER]LuminaCpp.exe,0" Type="string" />
-      <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Lumina.Image.TIFF\shell\open\command" Value="&quot;[INSTALLFOLDER]LuminaCpp.exe&quot; &quot;%1&quot;" Type="string" />
+      <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Lumina.Image.TIFF\DefaultIcon" Value="[INSTALLFOLDER]Lumina.exe,0" Type="string" />
+      <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Lumina.Image.TIFF\shell\open\command" Value="&quot;[INSTALLFOLDER]Lumina.exe&quot; &quot;%1&quot;" Type="string" />
       <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\.tiff\OpenWithProgids" Name="Lumina.Image.TIFF" Value="" Type="string" />
       <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\.tif\OpenWithProgids"  Name="Lumina.Image.TIFF" Value="" Type="string" />
 
       <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Lumina.Image.ICO" Value="Icon File" Type="string" />
-      <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Lumina.Image.ICO\DefaultIcon" Value="[INSTALLFOLDER]LuminaCpp.exe,0" Type="string" />
-      <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Lumina.Image.ICO\shell\open\command" Value="&quot;[INSTALLFOLDER]LuminaCpp.exe&quot; &quot;%1&quot;" Type="string" />
+      <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Lumina.Image.ICO\DefaultIcon" Value="[INSTALLFOLDER]Lumina.exe,0" Type="string" />
+      <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Lumina.Image.ICO\shell\open\command" Value="&quot;[INSTALLFOLDER]Lumina.exe&quot; &quot;%1&quot;" Type="string" />
       <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\.ico\OpenWithProgids" Name="Lumina.Image.ICO" Value="" Type="string" />
 
       <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Lumina.Image.WEBP" Value="WebP Image" Type="string" />
-      <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Lumina.Image.WEBP\DefaultIcon" Value="[INSTALLFOLDER]LuminaCpp.exe,0" Type="string" />
-      <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Lumina.Image.WEBP\shell\open\command" Value="&quot;[INSTALLFOLDER]LuminaCpp.exe&quot; &quot;%1&quot;" Type="string" />
+      <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Lumina.Image.WEBP\DefaultIcon" Value="[INSTALLFOLDER]Lumina.exe,0" Type="string" />
+      <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Lumina.Image.WEBP\shell\open\command" Value="&quot;[INSTALLFOLDER]Lumina.exe&quot; &quot;%1&quot;" Type="string" />
       <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\.webp\OpenWithProgids" Name="Lumina.Image.WEBP" Value="" Type="string" />
 
       <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Lumina.Image.HEIC" Value="HEIC Image" Type="string" />
-      <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Lumina.Image.HEIC\DefaultIcon" Value="[INSTALLFOLDER]LuminaCpp.exe,0" Type="string" />
-      <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Lumina.Image.HEIC\shell\open\command" Value="&quot;[INSTALLFOLDER]LuminaCpp.exe&quot; &quot;%1&quot;" Type="string" />
+      <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Lumina.Image.HEIC\DefaultIcon" Value="[INSTALLFOLDER]Lumina.exe,0" Type="string" />
+      <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Lumina.Image.HEIC\shell\open\command" Value="&quot;[INSTALLFOLDER]Lumina.exe&quot; &quot;%1&quot;" Type="string" />
       <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\.heic\OpenWithProgids" Name="Lumina.Image.HEIC" Value="" Type="string" />
       <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\.heif\OpenWithProgids" Name="Lumina.Image.HEIC" Value="" Type="string" />
 
       <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Lumina.Image.AVIF" Value="AVIF Image" Type="string" />
-      <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Lumina.Image.AVIF\DefaultIcon" Value="[INSTALLFOLDER]LuminaCpp.exe,0" Type="string" />
-      <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Lumina.Image.AVIF\shell\open\command" Value="&quot;[INSTALLFOLDER]LuminaCpp.exe&quot; &quot;%1&quot;" Type="string" />
+      <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Lumina.Image.AVIF\DefaultIcon" Value="[INSTALLFOLDER]Lumina.exe,0" Type="string" />
+      <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Lumina.Image.AVIF\shell\open\command" Value="&quot;[INSTALLFOLDER]Lumina.exe&quot; &quot;%1&quot;" Type="string" />
       <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\.avif\OpenWithProgids" Name="Lumina.Image.AVIF" Value="" Type="string" />
 
       <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Lumina.Image.JXL" Value="JPEG XL Image" Type="string" />
-      <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Lumina.Image.JXL\DefaultIcon" Value="[INSTALLFOLDER]LuminaCpp.exe,0" Type="string" />
-      <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Lumina.Image.JXL\shell\open\command" Value="&quot;[INSTALLFOLDER]LuminaCpp.exe&quot; &quot;%1&quot;" Type="string" />
+      <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Lumina.Image.JXL\DefaultIcon" Value="[INSTALLFOLDER]Lumina.exe,0" Type="string" />
+      <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Lumina.Image.JXL\shell\open\command" Value="&quot;[INSTALLFOLDER]Lumina.exe&quot; &quot;%1&quot;" Type="string" />
       <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\.jxl\OpenWithProgids" Name="Lumina.Image.JXL" Value="" Type="string" />
 
       <!-- Registered Applications capability -->

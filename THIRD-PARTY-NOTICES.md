@@ -1,7 +1,7 @@
 # Third-party notices
 
 Lumina itself is released under the [MIT License](LICENSE). The release binaries
-(`LuminaCpp.exe`, `LuminaShell.dll`) statically link the open-source libraries below.
+(`Lumina.exe`, `LuminaShell.dll`) statically link the open-source libraries below.
 The full license text of each one is in [`third-party-licenses/`](third-party-licenses).
 
 | Library | Version | License | Used for | Source |
@@ -26,7 +26,7 @@ Versions are the ones pinned by the vcpkg baseline in `LuminaCpp/vcpkg.json`.
 
 These libraries are linked statically. You can obtain their exact source from the links above
 (the versions are in the table). Lumina's own source code is public at
-https://github.com/aykq/Lumina, so you can rebuild `LuminaCpp.exe` and `LuminaShell.dll` against
+https://github.com/aykq/Lumina, so you can rebuild `Lumina.exe` and `LuminaShell.dll` against
 a modified copy of either library by following the *Building from Source* section of the README.
 
 ## x265 (GPL-2.0-or-later)

@@ -60,7 +60,7 @@ Son sürümü **[GitHub Releases](https://github.com/aykq/Lumina/releases/latest
 |-------|----------|
 | `Lumina-*-x64-Setup.exe` | Önerilen: rehberli kurulum (Inno Setup) |
 | `Lumina-*-x64.msi` | Kurumsal / Grup İlkesi dağıtımı için MSI |
-| `Lumina-*-x64-Portable.zip` | Kurulum gerektirmez; `LuminaCpp.exe`'yi doğrudan çalıştırın |
+| `Lumina-*-x64-Portable.zip` | Klasörün tamamını çıkarıp `Lumina.exe` dosyasını açın. `portable.flag` yanında kalsın. Ayarlar ve konum önbelleği `data/` içinde tutulur. |
 
 **Sistem gereksinimleri:** Windows 10 sürüm 1809 (build 17763) veya üzeri, x64.
 

@@ -170,7 +170,7 @@ static constexpr int                                   kPrefetchRange  = 2;
 
 // --- GPS adres (Photon reverse geocoding) in-process + disk cache ---
 // Key: ~50m hassasiyetle yuvarlanmış "%.4f,%.4f", Value: konum adı
-// Disk cache: %APPDATA%\Lumina\location_cache.txt — uygulama başlangıcında yüklenir.
+
 static std::mutex                                       g_locationCacheMutex;
 static std::unordered_map<std::wstring, std::wstring>  g_locationCache;
 
@@ -642,27 +642,79 @@ static bool HitTestInfoButton(HWND hwnd, float x, float y, float panelW)
     return x >= x0 && x <= x1 && y >= y0 && y <= y1;
 }
 
-// --- Registry ayarları ---
+
 
 static constexpr wchar_t kRegKey[] = L"Software\\Lumina";
 
+static std::wstring PortableDataDirectory(const std::wstring& exe)
+{
+    const auto pos = exe.find_last_of(L"\\/");
+    if (pos == std::wstring::npos) return {};
+    const auto dir = exe.substr(0, pos + 1);
+    DWORD attr = GetFileAttributesW((dir + L"portable.flag").c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) return {};
+    return dir + L"data";
+}
+
+static std::wstring g_portableData;
+
+class Settings
+{
+    HKEY key = nullptr;
+    std::wstring ini;
+public:
+    explicit Settings(bool write)
+    {
+        if (!g_portableData.empty())
+        {
+            if (write) CreateDirectoryW(g_portableData.c_str(), nullptr);
+            ini = g_portableData + L"\\settings.ini";
+        }
+        else if (write)
+            RegCreateKeyExW(HKEY_CURRENT_USER, kRegKey, 0, nullptr, 0, KEY_WRITE, nullptr, &key, nullptr);
+        else
+            RegOpenKeyExW(HKEY_CURRENT_USER, kRegKey, 0, KEY_READ, &key);
+    }
+    ~Settings() { if (key) RegCloseKey(key); }
+    Settings(const Settings&) = delete;
+    Settings& operator=(const Settings&) = delete;
+
+    void Set(const wchar_t* name, int value)
+    {
+        if (!ini.empty())
+            WritePrivateProfileStringW(L"Lumina", name, std::to_wstring(value).c_str(), ini.c_str());
+        else if (key)
+            RegSetValueExW(key, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&value), sizeof(value));
+    }
+
+    bool Get(const wchar_t* name, int& value) const
+    {
+        if (!ini.empty())
+        {
+            wchar_t buf[32]{};
+            DWORD n = GetPrivateProfileStringW(L"Lumina", name, L"", buf, _countof(buf), ini.c_str());
+            if (!n || n >= _countof(buf) - 1) return false;
+            wchar_t* end = nullptr;
+            auto parsed = wcstoll(buf, &end, 10);
+            if (*end || parsed < INT_MIN || parsed > INT_MAX) return false;
+            value = static_cast<int>(parsed);
+            return true;
+        }
+        DWORD size = sizeof(value), type = REG_DWORD;
+        return key && RegQueryValueExW(key, name, nullptr, &type, reinterpret_cast<LPBYTE>(&value), &size)
+            == ERROR_SUCCESS && size == sizeof(value) && type == REG_DWORD;
+    }
+};
+
 static void SaveSettings()
 {
-    HKEY hKey;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, kRegKey, 0, nullptr,
-                        0, KEY_WRITE, nullptr, &hKey, nullptr) == ERROR_SUCCESS)
-    {
-        DWORD val = g_viewState.showInfoPanel ? 1 : 0;
-        RegSetValueExW(hKey, L"ShowInfoPanel",  0, REG_DWORD, reinterpret_cast<const BYTE*>(&val), sizeof(DWORD));
-        val = g_viewState.use12HourTime ? 1 : 0;
-        RegSetValueExW(hKey, L"Use12HourTime", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&val), sizeof(DWORD));
-        val = g_viewState.showThumbStrip ? 1 : 0;
-        RegSetValueExW(hKey, L"ShowThumbStrip", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&val), sizeof(DWORD));
-        val = static_cast<DWORD>(static_cast<int>(g_viewState.locationConsent));
-        RegSetValueExW(hKey, L"LocationConsent", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&val), sizeof(DWORD));
-        RegCloseKey(hKey);
-    }
+    Settings s(true);
+    s.Set(L"ShowInfoPanel", g_viewState.showInfoPanel);
+    s.Set(L"Use12HourTime", g_viewState.use12HourTime);
+    s.Set(L"ShowThumbStrip", g_viewState.showThumbStrip);
+    s.Set(L"LocationConsent", static_cast<int>(g_viewState.locationConsent));
 }
+
 
 static void SaveWindowPlacement(HWND hwnd)
 {
@@ -683,20 +735,11 @@ static void SaveWindowPlacement(HWND hwnd)
     int h = rc.bottom - rc.top;
     if (w < 100 || h < 100) return;  // Anormal değerleri kaydetme
 
-    HKEY hKey;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, kRegKey, 0, nullptr,
-                        0, KEY_WRITE, nullptr, &hKey, nullptr) == ERROR_SUCCESS)
-    {
-        DWORD dx = static_cast<DWORD>(rc.left);
-        DWORD dy = static_cast<DWORD>(rc.top);
-        DWORD dw = static_cast<DWORD>(w);
-        DWORD dh = static_cast<DWORD>(h);
-        RegSetValueExW(hKey, L"WindowX", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&dx), sizeof(DWORD));
-        RegSetValueExW(hKey, L"WindowY", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&dy), sizeof(DWORD));
-        RegSetValueExW(hKey, L"WindowW", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&dw), sizeof(DWORD));
-        RegSetValueExW(hKey, L"WindowH", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&dh), sizeof(DWORD));
-        RegCloseKey(hKey);
-    }
+    Settings s(true);
+    s.Set(L"WindowX", rc.left);
+    s.Set(L"WindowY", rc.top);
+    s.Set(L"WindowW", w);
+    s.Set(L"WindowH", h);
 }
 
 static void LoadSettings()
@@ -706,44 +749,23 @@ static void LoadSettings()
     GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_ITIME, localeBuf, _countof(localeBuf));
     g_viewState.use12HourTime = (localeBuf[0] != L'1');
 
-    HKEY hKey;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, kRegKey, 0, KEY_READ, &hKey) == ERROR_SUCCESS)
+    Settings s(false);
+    int val;
+    if (s.Get(L"ShowInfoPanel", val)) g_viewState.showInfoPanel = val != 0;
+    if (s.Get(L"Use12HourTime", val)) g_viewState.use12HourTime = val != 0;
+    if (s.Get(L"ShowThumbStrip", val)) g_viewState.showThumbStrip = val != 0;
+    if (s.Get(L"LocationConsent", val) && (val == 1 || val == 2))
+        g_viewState.locationConsent = static_cast<LocationConsent>(val);
+
+    int x, y, w, h;
+    if (s.Get(L"WindowX", x) && s.Get(L"WindowY", y) &&
+        s.Get(L"WindowW", w) && s.Get(L"WindowH", h) &&
+        w >= 100 && h >= 100 && w <= 65535 && h <= 65535 &&
+        x <= INT_MAX - w && y <= INT_MAX - h)
     {
-        DWORD val = 0, sz = sizeof(DWORD);
-        if (RegQueryValueExW(hKey, L"ShowInfoPanel", nullptr, nullptr, reinterpret_cast<LPBYTE>(&val), &sz) == ERROR_SUCCESS)
-            g_viewState.showInfoPanel = (val != 0);
-        sz = sizeof(DWORD);
-        if (RegQueryValueExW(hKey, L"Use12HourTime", nullptr, nullptr, reinterpret_cast<LPBYTE>(&val), &sz) == ERROR_SUCCESS)
-            g_viewState.use12HourTime = (val != 0);
-        sz = sizeof(DWORD);
-        if (RegQueryValueExW(hKey, L"ShowThumbStrip", nullptr, nullptr, reinterpret_cast<LPBYTE>(&val), &sz) == ERROR_SUCCESS)
-            g_viewState.showThumbStrip = (val != 0);
-        sz = sizeof(DWORD);
-        if (RegQueryValueExW(hKey, L"LocationConsent", nullptr, nullptr, reinterpret_cast<LPBYTE>(&val), &sz) == ERROR_SUCCESS)
-        {
-            if (val == 1) g_viewState.locationConsent = LocationConsent::Enabled;
-            else if (val == 2) g_viewState.locationConsent = LocationConsent::Disabled;
-        }
-
-        // Pencere pozisyon/boyut
-        DWORD wx = 0, wy = 0, ww = 0, wh = 0;
-        DWORD szD = sizeof(DWORD);
-        bool hasX = RegQueryValueExW(hKey, L"WindowX", nullptr, nullptr, reinterpret_cast<LPBYTE>(&wx), &szD) == ERROR_SUCCESS; szD = sizeof(DWORD);
-        bool hasY = RegQueryValueExW(hKey, L"WindowY", nullptr, nullptr, reinterpret_cast<LPBYTE>(&wy), &szD) == ERROR_SUCCESS; szD = sizeof(DWORD);
-        bool hasW = RegQueryValueExW(hKey, L"WindowW", nullptr, nullptr, reinterpret_cast<LPBYTE>(&ww), &szD) == ERROR_SUCCESS; szD = sizeof(DWORD);
-        bool hasH = RegQueryValueExW(hKey, L"WindowH", nullptr, nullptr, reinterpret_cast<LPBYTE>(&wh), &szD) == ERROR_SUCCESS;
-
-        if (hasX && hasY && hasW && hasH && ww >= 100 && wh >= 100)
-        {
-            int ix = static_cast<int>(wx), iy = static_cast<int>(wy);
-            int iw = static_cast<int>(ww), ih = static_cast<int>(wh);
-            // Pencerenin en az bir monitörle kesiştiğini doğrula
-            RECT rc = { ix, iy, ix + iw, iy + ih };
-            if (MonitorFromRect(&rc, MONITOR_DEFAULTTONULL) != nullptr)
-                g_savedWindowRect = { ix, iy, iw, ih, true };
-        }
-
-        RegCloseKey(hKey);
+        RECT rc = { x, y, x + w, y + h };
+        if (MonitorFromRect(&rc, MONITOR_DEFAULTTONULL))
+            g_savedWindowRect = { x, y, w, h, true };
     }
     // Başlangıçta animasyon yok — doğrudan hedeflere atla
     g_viewState.panelAnimWidth  = g_viewState.showInfoPanel  ? PanelLayout::Width  : 0.0f;
@@ -1123,6 +1145,7 @@ static void StartTileFetches(HWND hwnd, double lat, double lon)
 
 static std::wstring GetLocationCachePath()
 {
+    if (!g_portableData.empty()) return g_portableData + L"\\location_cache.txt";
     wchar_t appdata[MAX_PATH];
     if (!GetEnvironmentVariableW(L"APPDATA", appdata, MAX_PATH)) return {};
     return std::wstring(appdata) + L"\\Lumina\\location_cache.txt";
@@ -4923,6 +4946,11 @@ int WINAPI WinMain(
     timeBeginPeriod(1);
     QueryPerformanceFrequency(&g_qpcFreq);
 
+    std::wstring exePath(32768, L'\0');
+    DWORD exeLength = GetModuleFileNameW(nullptr, exePath.data(), static_cast<DWORD>(exePath.size()));
+    if (!exeLength || exeLength >= exePath.size()) return 1;
+    exePath.resize(exeLength);
+    g_portableData = PortableDataDirectory(exePath);
     LoadSettings();
     LoadLocationCache();
     StartLocationPrefetchThread();

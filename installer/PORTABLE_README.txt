@@ -1,46 +1,33 @@
-Lumina Portable Version
-=========================
+Lumina Portable
+===============
 
-This archive contains the portable version of Lumina.
-No installer is required, but the shell thumbnail handler must be
-registered manually for Explorer thumbnails to work.
+Extract the entire Lumina folder and run Lumina.exe. Keep portable.flag
+beside the executable. The viewer includes the x64 Visual C++ runtime
+files it needs. No administrator access is required to view photos.
 
-Files
------
-  LuminaCpp.exe     Main application
-  LuminaShell.dll   Shell thumbnail handler (HEIC/HEIF, JXL, AVIF, WebP)
+Preferences and window placement are stored in data\settings.ini.
+The location cache in data\location_cache.txt may contain private
+locations. Do not share the data folder. On read-only media changes
+last only for the current session.
 
-Quick Start
------------
-1. Extract both files to any folder (e.g. C:\Tools\Lumina\)
-2. Run LuminaCpp.exe directly, no installation needed
+Close Lumina before updating. Extract the new ZIP and copy your data
+folder into the new Lumina folder. Older releases used the installed
+app's registry preferences. These are left untouched and are not imported.
 
-Enabling Explorer Thumbnails (optional)
------------------------------------------
-To see thumbnails for HEIC, JXL, AVIF, and WebP files in Explorer,
-register the shell extension with administrator privileges:
+Explorer thumbnails (optional)
+------------------------------
+For Explorer integration we recommend the installer. The optional
+extras\LuminaShell.dll registers system-wide and may require the x64
+Visual C++ Redistributable. Skip this step if Lumina is already installed.
+Only register from a permanent, trusted location. In an elevated command
+prompt, replace the example path with your actual path.
 
-  1. Open PowerShell or Command Prompt as Administrator
-  2. Run:
-       regsvr32 "C:\path\to\LuminaShell.dll"
-  3. Replace the path with the actual location of LuminaShell.dll
+Register:
+  regsvr32 "C:\Tools\Lumina\extras\LuminaShell.dll"
 
-To unregister:
-       regsvr32 /u "C:\path\to\LuminaShell.dll"
+Unregister before moving or removing the folder:
+  regsvr32 /u "C:\Tools\Lumina\extras\LuminaShell.dll"
 
-Setting Lumina as Default App
--------------------------------
-1. Right-click any image file in Explorer
-2. Choose "Open with" > "Choose another app"
-3. Select LuminaCpp.exe and tick "Always use this app"
-
-Or go to: Settings > Apps > Default apps > Choose defaults by file type
-
-Notes
------
-- Lumina saves window position and preferences to the registry
-  under HKEY_CURRENT_USER\Software\Lumina
-- To fully remove these settings after uninstalling:
-  reg delete "HKCU\Software\Lumina" /f
-
-GitHub: https://github.com/aykq/Lumina
+If you chose Lumina as a default app, change the association in Windows
+Settings before removing it. Otherwise simply delete the portable folder.
+https://github.com/aykq/Lumina

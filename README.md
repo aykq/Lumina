@@ -60,7 +60,7 @@ Download the latest release from **[GitHub Releases](https://github.com/aykq/Lum
 |---------|-------------|
 | `Lumina-*-x64-Setup.exe` | Recommended: guided installer (Inno Setup) |
 | `Lumina-*-x64.msi` | MSI for enterprise / Group Policy deployment |
-| `Lumina-*-x64-Portable.zip` | No install required; run `LuminaCpp.exe` directly |
+| `Lumina-*-x64-Portable.zip` | Extract the entire folder and run `Lumina.exe`. Keep `portable.flag` beside it. Preferences and location cache stay in `data/` |
 
 **System requirements:** Windows 10 version 1809 (build 17763) or later, x64.
 

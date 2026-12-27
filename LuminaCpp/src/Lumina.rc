@@ -20,7 +20,7 @@ BEGIN
             VALUE "FileVersion",      "1.4.5.0"
             VALUE "InternalName",     "Lumina"
             VALUE "LegalCopyright",   "Copyright © 2026 AykQ"
-            VALUE "OriginalFilename", "LuminaCpp.exe"
+            VALUE "OriginalFilename", "Lumina.exe"
             VALUE "ProductName",      "Lumina"
             VALUE "ProductVersion",   "1.4.5.0"
         END

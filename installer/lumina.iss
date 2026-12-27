@@ -1,3 +1,7 @@
+#if GetEnv("GITHUB_ACTIONS") != "true"
+  #pragma message "WARNING: Local build for testing only. Distribute releases through GitHub Actions."
+#endif
+
 #ifndef AppVersion
   #define AppVersion "1.0.0"
 #endif
@@ -5,7 +9,7 @@
 #define AppName           "Lumina"
 #define AppPublisher      "Lumina"
 #define AppURL            "https://github.com/aykq/Lumina"
-#define AppExeName        "LuminaCpp.exe"
+#define AppExeName        "Lumina.exe"
 #define AppDllName        "LuminaShell.dll"
 #define AppId             "{{4B8E9F2D-1A3C-4D6E-8F9A-1B2C3D4E5F6A}"
 #define ClsidLuminaShell  "3C7F5A2D-4B8E-4F5C-A1B2-3C4D5E6F7A8B"
@@ -50,6 +54,9 @@ Name: "assoc\webp";  Description: "WebP (.webp)";                GroupDescriptio
 Name: "assoc\heic";  Description: "HEIC / HEIF (.heic, .heif)";  GroupDescription: "Associate image formats with Lumina:"; Flags: checkedonce
 Name: "assoc\avif";  Description: "AVIF (.avif)";                GroupDescription: "Associate image formats with Lumina:"; Flags: checkedonce
 Name: "assoc\jxl";   Description: "JPEG XL (.jxl)";             GroupDescription: "Associate image formats with Lumina:"; Flags: checkedonce
+
+[InstallDelete]
+Type: files; Name: "{app}\LuminaCpp.exe"; Check: FileExists(ExpandConstant('{app}\unins000.dat'))
 
 [Files]
 Source: "..\x64\Release\{#AppExeName}"; DestDir: "{app}"; Flags: ignoreversion
@@ -182,23 +189,3 @@ Root: HKLM; Subkey: "SOFTWARE\Lumina\Capabilities\FileAssociations"; ValueType: 
 ; ──────────────────────────────────────────────────────────────────────────────
 Root: HKLM; Subkey: "SOFTWARE\Classes\CLSID\{{{#ClsidLuminaShell}}";                    Flags: uninsdeletekey; Permissions: admins-full system-full users-read
 Root: HKLM; Subkey: "SOFTWARE\Classes\CLSID\{{{#ClsidLuminaShell}}\InprocServer32";     Permissions: admins-full system-full users-read
-
-[Code]
-function InitializeSetup(): Boolean;
-begin
-  Result := True;
-  if GetEnv('GITHUB_ACTIONS') <> 'true' then
-  begin
-    if MsgBox(
-      'WARNING: Local Build' + #13#10 + #13#10 +
-      'This installer is being compiled outside of the official CI pipeline.' + #13#10 +
-      'Release installers must only be built via GitHub Actions to ensure' + #13#10 +
-      'supply-chain integrity (SLSA provenance attestation, SHA-256 checksums).' + #13#10 + #13#10 +
-      'Do NOT distribute this installer. Proceed only for local testing.' + #13#10 + #13#10 +
-      'Continue anyway?',
-      mbConfirmation, MB_YESNO) = IDNO then
-    begin
-      Result := False;
-    end;
-  end;
-end;

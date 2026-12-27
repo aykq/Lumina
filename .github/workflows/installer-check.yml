@@ -45,7 +45,7 @@ jobs:
       - name: Setup vcpkg
         uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2  # v11.6
         with:
-          vcpkgGitCommitId: 'dbbd673624c057174dd51ef85758951032717715'
+          vcpkgGitCommitId: 'd7d5eee2611cd25a114e65ac4d148738f206be81'
 
       - name: Integrate vcpkg with MSBuild
         shell: pwsh

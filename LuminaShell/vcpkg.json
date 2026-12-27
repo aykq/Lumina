@@ -1,11 +1,18 @@
 {
   "name": "photoviewershell",
   "version": "0.1.0",
-  "builtin-baseline": "dbbd673624c057174dd51ef85758951032717715",
+  "builtin-baseline": "d7d5eee2611cd25a114e65ac4d148738f206be81",
   "dependencies": [
     "libwebp",
     "libheif",
     "libjxl",
+    {
+      "$comment": "libavif 1.4.2 needs libjpeg, which libyuv 1989 no longer pulls in by default",
+      "name": "libyuv",
+      "features": [
+        "jpeg"
+      ]
+    },
     {
       "name": "libavif",
       "features": [

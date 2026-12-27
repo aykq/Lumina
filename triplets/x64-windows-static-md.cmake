@@ -7,8 +7,3 @@ if(PORT STREQUAL "libde265")
     set(VCPKG_CXX_FLAGS_RELEASE "/O1")
     set(VCPKG_C_FLAGS_RELEASE "/O1")
 endif()
-
-# With plugin loading on, libheif loads every *.dll in the root of the current drive
-if(PORT STREQUAL "libheif")
-    set(VCPKG_CMAKE_CONFIGURE_OPTIONS "-DENABLE_PLUGIN_LOADING=OFF")
-endif()

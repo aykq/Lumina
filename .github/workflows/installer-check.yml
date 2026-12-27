@@ -1,0 +1,128 @@
+name: Windows installer checks
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  install:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [exe, msi]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+
+      - name: Set test version
+        id: version
+        shell: bash
+        run: echo "VERSION=1.6.0" >> "$GITHUB_OUTPUT"
+
+      - name: Stamp version into exe resource
+        shell: pwsh
+        run: |
+          $v = "${{ steps.version.outputs.VERSION }}"
+          $path = Join-Path $PWD 'LuminaCpp\src\Lumina.rc'
+          $rc = [IO.File]::ReadAllText($path)
+          $rc = $rc -replace '(FILEVERSION|PRODUCTVERSION)(\s+)[\d,]+', ('${1}${2}' + ($v -replace '\.', ',') + ',0')
+          $rc = $rc -replace '("(?:File|Product)Version",\s+")[\d.]+(")', ('${1}' + $v + '.0${2}')
+          [IO.File]::WriteAllText($path, $rc, (New-Object Text.UTF8Encoding $false))
+
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce  # v2.0.0
+
+      - name: Setup vcpkg
+        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2  # v11.6
+        with:
+          vcpkgGitCommitId: 'dbbd673624c057174dd51ef85758951032717715'
+
+      - name: Integrate vcpkg with MSBuild
+        shell: pwsh
+        run: |
+          & "$env:VCPKG_ROOT\vcpkg.exe" integrate install
+
+      - name: Build LuminaCpp
+        shell: pwsh
+        run: |
+          msbuild LuminaCpp\LuminaCpp.vcxproj `
+            /p:Configuration=Release `
+            /p:Platform=x64 `
+            "/p:SolutionDir=$env:GITHUB_WORKSPACE\" `
+            /m
+
+      - name: Build LuminaShell
+        shell: pwsh
+        run: |
+          msbuild LuminaShell\LuminaShell.vcxproj `
+            /p:Configuration=Release `
+            /p:Platform=x64 `
+            "/p:SolutionDir=$env:GITHUB_WORKSPACE\" `
+            /m
+
+      - name: Build Inno Setup installer
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          & $iscc /DAppVersion="${{ steps.version.outputs.VERSION }}" installer\lumina.iss
+
+      - name: Install WiX Toolset v4
+        shell: pwsh
+        run: dotnet tool install --global wix --version "4.0.6"
+
+      - name: Build MSI
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.version.outputs.VERSION }}"
+          wix build installer\lumina.wxs `
+            -arch x64 `
+            -d Version="$ver" `
+            -o "installer\output\Lumina-$ver-x64.msi"
+
+      - name: Check clean installation and upgrade from 1.5.3
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $msi = '${{ matrix.package }}' -eq 'msi'
+          $suffix = if ($msi) { '.msi' } else { '-Setup.exe' }
+          $old = "Lumina-1.5.3-x64$suffix"
+          gh release download v1.5.3 -p $old -p SHA256SUMS.txt
+          if ($LASTEXITCODE) { throw 'Download failed' }
+          $hash = (Get-FileHash $old).Hash
+          if (!(Select-String SHA256SUMS.txt -Pattern "^$hash\s+$([regex]::Escape($old))$")) { throw 'Checksum mismatch' }
+          $candidate = "installer\output\Lumina-1.6.0-x64$suffix"
+          $dir = "$env:ProgramFiles\Lumina"
+          function Install-PackageFile($file) {
+            $path = (Resolve-Path $file).Path
+            if ($msi) {
+              $process = Start-Process msiexec.exe "/i `"$path`" /qn /norestart" -Wait -PassThru
+            } else {
+              $process = Start-Process $path '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS="assoc\jpg,assoc\png"' -Wait -PassThru
+            }
+            if ($process.ExitCode) { throw "$file failed: $($process.ExitCode)" }
+          }
+          function Check-Install {
+            if (!(Test-Path "$dir\Lumina.exe") -or (Test-Path "$dir\LuminaCpp.exe")) { throw 'Unexpected executable layout' }
+            foreach ($format in 'JPG','PNG') {
+              $key = "HKLM:\SOFTWARE\Classes\Lumina.Image.$format\shell\open\command"
+              if ((Get-Item $key).GetValue('') -ne "`"$dir\Lumina.exe`" `"%1`"") { throw "Invalid $format command" }
+            }
+          }
+          Install-PackageFile $candidate
+          Check-Install
+          Write-Host 'Clean install passed'
+          if ($msi) {
+            $remove = Start-Process msiexec.exe "/x `"$((Resolve-Path $candidate).Path)`" /qn /norestart" -Wait -PassThru
+          } else {
+            $remove = Start-Process "$dir\unins000.exe" '/VERYSILENT /NORESTART' -Wait -PassThru
+          }
+          if ($remove.ExitCode -or (Test-Path "$dir\Lumina.exe")) { throw 'Uninstall failed' }
+          Install-PackageFile $old
+          if (!(Test-Path "$dir\LuminaCpp.exe")) { throw 'Baseline missing' }
+          $settings = 'HKCU:\Software\Lumina'
+          New-Item $settings -Force | Out-Null
+          New-ItemProperty $settings Use12HourTime -PropertyType DWord -Value 1 -Force | Out-Null
+          Install-PackageFile $candidate
+          Check-Install
+          if ((Get-ItemPropertyValue $settings Use12HourTime) -ne 1) { throw 'Setting lost' }
+          Write-Host 'Upgrade passed'

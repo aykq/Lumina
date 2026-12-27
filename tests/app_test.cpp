@@ -56,6 +56,37 @@ namespace fake {
         if (dialogFilter) ofn->nFilterIndex = dialogFilter;
         return TRUE;
     }
+    std::wstring openAnswer, openFilter;
+    BOOL OpenDialog(OPENFILENAMEW* ofn)
+    {
+        openFilter = ofn->lpstrFilter + wcslen(ofn->lpstrFilter) + 1;
+        if (openAnswer.empty()) return FALSE;
+        wcscpy_s(ofn->lpstrFile, ofn->nMaxFile, openAnswer.c_str());
+        return TRUE;
+    }
+    std::vector<uint8_t> clipboard;
+    bool clipboardBusy = false;
+    BOOL ClipOpen(HWND) { return !clipboardBusy; }
+    BOOL ClipEmpty() { clipboard.clear(); return TRUE; }
+    BOOL ClipClose() { return TRUE; }
+    HANDLE ClipSet(UINT, HANDLE h)
+    {
+        auto* p = static_cast<uint8_t*>(GlobalLock(h));
+        clipboard.assign(p, p + GlobalSize(h));
+        GlobalUnlock(h);
+        return h;
+    }
+    WINDOWPLACEMENT placement = {};
+    RECT windowRect = {};
+    LONG_PTR style = WS_OVERLAPPEDWINDOW | WS_VISIBLE;
+    BOOL GetPlacement(HWND, WINDOWPLACEMENT* p) { *p = placement; return TRUE; }
+    BOOL SetPlacement(HWND, const WINDOWPLACEMENT* p) { placement = *p; windowRect = p->rcNormalPosition; return TRUE; }
+    BOOL SetPos(HWND, HWND, int x, int y, int w, int h, UINT f) { if (!(f & SWP_NOSIZE)) windowRect = { x, y, x + w, y + h }; return TRUE; }
+    BOOL GetRect(HWND, RECT* r) { *r = windowRect; return TRUE; }
+    LONG_PTR GetLong(HWND, int) { return style; }
+    LONG_PTR SetLong(HWND, int, LONG_PTR v) { style = v; return v; }
+    HWND Foreground() { return nullptr; }
+    HCURSOR Cursor(HCURSOR c) { return c; }
     int MsgBox(HWND, LPCWSTR, LPCWSTR, UINT) { ++messageBoxes; return messageBoxAnswer; }
     LSTATUS RegCreate(HKEY, LPCWSTR, DWORD, LPWSTR, DWORD, REGSAM, void*, PHKEY k, LPDWORD) { *k = (HKEY)1; return ERROR_SUCCESS; }
     LSTATUS RegOpen(HKEY, LPCWSTR, DWORD, REGSAM, PHKEY k) { *k = (HKEY)1; return ERROR_SUCCESS; }
@@ -84,6 +115,19 @@ namespace fake {
 #define SHFileOperationW fake::ShFileOp
 #define GetSaveFileNameW fake::SaveDialog
 #define MessageBoxW fake::MsgBox
+#define GetOpenFileNameW fake::OpenDialog
+#define OpenClipboard fake::ClipOpen
+#define EmptyClipboard fake::ClipEmpty
+#define CloseClipboard fake::ClipClose
+#define SetClipboardData fake::ClipSet
+#define GetWindowPlacement fake::GetPlacement
+#define SetWindowPlacement fake::SetPlacement
+#define SetWindowPos fake::SetPos
+#define GetWindowRect fake::GetRect
+#define GetWindowLongPtrW fake::GetLong
+#define SetWindowLongPtrW fake::SetLong
+#define GetForegroundWindow fake::Foreground
+#define SetCursor fake::Cursor
 #define RegCreateKeyExW fake::RegCreate
 #define RegOpenKeyExW fake::RegOpen
 #define RegSetValueExW fake::RegSet
@@ -203,6 +247,9 @@ static std::wstring Open(const wchar_t* name, std::initializer_list<const wchar_
     fake::ctrl = fake::shift = false;
     fake::dialogAnswer.clear();
     fake::dialogFilter = 0;
+    fake::openAnswer.clear();
+    fake::clipboardBusy = false;
+    g_fullScreen = FullScreen{};
     fake::messageBoxes = 0;
     fake::destroys = 0;
 
@@ -749,6 +796,98 @@ TEST("a photo dropped on an empty window opens")
     REQUIRE(Pump(WM_DECODE_DONE));
     CHECK(Shown() == 'c' && g_imageInfo.errorMessage.empty());
     StopDirectoryWatcher();
+}
+TEST("F11 shows only the photo, survives browsing, and Esc brings the window back")
+{
+    fake::registry.clear();
+    fake::placement.rcNormalPosition = fake::windowRect = { 100, 100, 900, 700 };
+    Open(L"a.jpg");
+    g_viewState.showInfoPanel = true;
+    Key(VK_F11);
+    CHECK(g_fullScreen.active && !(fake::style & WS_CAPTION));
+    CHECK(!g_viewState.showThumbStrip && !g_viewState.showInfoPanel && g_viewState.stripAnimHeight == 0);
+    CHECK(fake::windowRect.right - fake::windowRect.left == GetSystemMetrics(SM_CXSCREEN));
+    Timer_IndexIdle(nullptr);
+    CHECK(g_viewState.controlsHidden);
+    Key(VK_RIGHT); Pump(WM_DECODE_DONE);
+    CHECK(g_fullScreen.active && g_viewState.controlsHidden && Shown() == 'b');
+    On_WM_MOUSEMOVE(nullptr, MAKELPARAM(5, 5));
+    CHECK(!g_viewState.controlsHidden);
+    Timer_IndexIdle(nullptr);
+    On_WM_MOUSEMOVE(nullptr, MAKELPARAM(5, 5));
+    CHECK(g_viewState.controlsHidden);
+    Key('T');
+    CHECK(fake::registry[L"ShowThumbStrip"] == 1 && fake::registry[L"ShowInfoPanel"] == 1);
+    SaveWindowPlacement(nullptr);
+    CHECK(fake::registry[L"WindowX"] == 100 && fake::registry[L"WindowW"] == 800);
+    Key(VK_ESCAPE);
+    CHECK(!g_fullScreen.active && fake::destroys == 0 && (fake::style & WS_CAPTION));
+    CHECK(g_viewState.showThumbStrip && g_viewState.showInfoPanel && !g_viewState.controlsHidden);
+    CHECK(fake::windowRect.left == 100 && fake::windowRect.right == 900);
+    Timer_IndexIdle(nullptr);
+    CHECK(!g_viewState.controlsHidden);
+    Key(VK_ESCAPE);
+    CHECK(fake::destroys == 1);
+    fake::registry.clear();
+}
+TEST("Ctrl+C copies the photo on screen, unsaved edits included, C alone does not")
+{
+    Open(L"a.jpg");
+    fake::clipboard.clear();
+    Key('C');
+    CHECK(fake::clipboard.empty());
+    fake::ctrl = true;
+    Key('C');
+    REQUIRE(fake::clipboard.size() >= 40 + 8);
+    auto* bi = reinterpret_cast<BITMAPINFOHEADER*>(fake::clipboard.data());
+    CHECK(bi->biWidth == 2 && bi->biHeight == 1 && bi->biBitCount == 32);
+    CHECK(fake::clipboard[40] == 'a' && fake::clipboard[45] == 'a');
+    CHECK(g_viewState.toastText == L"Photo copied");
+    fake::ctrl = false;
+    Key(VK_OEM_6);
+    fake::ctrl = true;
+    Key('C');
+    bi = reinterpret_cast<BITMAPINFOHEADER*>(fake::clipboard.data());
+    CHECK(bi->biWidth == 1 && bi->biHeight == 2);
+    CHECK(fake::clipboard[45] == 'a' || fake::clipboard[41] == 'a');  // the bottom row comes first
+    fake::clipboardBusy = true;
+    Key('C');
+    CHECK(g_viewState.toastText == L"The photo could not be copied");
+}
+TEST("a copied transparent photo gets a white background")
+{
+    const auto dib = MakeDib({ 0,0,0,0, 10,20,30,255, 50,50,50,100, 1,2,3,255 }, 2, 2);
+    const std::vector<uint8_t> px(dib.begin() + 40, dib.end());
+    CHECK(px == std::vector<uint8_t>({ 205,205,205,255, 1,2,3,255, 255,255,255,255, 10,20,30,255 }));
+}
+TEST("Ctrl+O opens the chosen photo with its folder, a cancel keeps the view")
+{
+    Open(L"a.jpg");
+    auto other = NewTempDir();
+    WriteText(other + L"\\z.jxl", "z");
+    fake::ctrl = true;
+    Key('O');
+    CHECK(Shown() == 'a' && g_navigator->total() == 3);
+    CHECK(fake::openFilter.find(L"*.heic") != std::wstring::npos && fake::openFilter.find(L"*.jxl") != std::wstring::npos);
+    fake::openAnswer = other + L"\\z.jxl";
+    Key('O');
+    REQUIRE(Pump(WM_DECODE_DONE));
+    CHECK(Shown() == 'z' && g_navigator->total() == 1);
+    StopDirectoryWatcher();
+}
+TEST("+ and - zoom, 0 fits the photo again, and dialogs keep the keys to themselves")
+{
+    Open(L"a.jpg");
+    On_WM_CHAR(nullptr, L'+');
+    CHECK(g_viewState.zoomTarget > 1.1f);
+    On_WM_CHAR(nullptr, L'-'); On_WM_CHAR(nullptr, L'-');
+    CHECK(g_viewState.zoomTarget < 0.9f);
+    g_viewState.panXTarget = 40;
+    On_WM_CHAR(nullptr, L'0');
+    CHECK(g_viewState.zoomTarget == 1.0f && g_viewState.panXTarget == 0);
+    DoOpenConvertDialog(nullptr);
+    On_WM_CHAR(nullptr, L'+');
+    CHECK(g_viewState.zoomTarget == 1.0f);
 }
 TEST("a failed Convert drops the progress message and warns")
 {

@@ -51,6 +51,13 @@ bool FolderNavigator::IsSupported(const std::wstring& path)
     return IsSupportedExtension(path);
 }
 
+std::wstring FolderNavigator::DialogPattern()
+{
+    std::wstring s;
+    for (auto ext : kSupportedExts) s += (s.empty() ? L"*" : L";*") + std::wstring(ext);
+    return s;
+}
+
 std::wstring FolderNavigator::FirstPhotoIn(const std::wstring& dir)
 {
     std::wstring d = dir;

@@ -561,6 +561,9 @@ static void CacheDecodeResult(DecodeResult* result, uint64_t epoch)
 // result'ın sahipliğini almaz; çağıran silmekten sorumludur.
 static void ApplyDecodeResult(HWND hwnd, DecodeResult* result);  // ileriye bildirim
 
+static bool IsModalOpen();
+static void OpenDropped(HWND hwnd, const std::vector<std::wstring>& paths);
+
 static void UpdateWindowTitle(HWND hwnd, const std::wstring& filePath)
 {
     std::wstring title = L"Lumina";
@@ -708,12 +711,22 @@ public:
     }
 };
 
+// Full screen starts without the strip and panel; what the window had comes back afterwards
+struct FullScreen
+{
+    bool            active    = false;
+    bool            showStrip = false;
+    bool            showPanel = false;
+    WINDOWPLACEMENT placement = {};
+};
+static FullScreen g_fullScreen;
+
 static void SaveSettings()
 {
     Settings s(true);
-    s.Set(L"ShowInfoPanel", g_viewState.showInfoPanel);
+    s.Set(L"ShowInfoPanel", g_fullScreen.active ? g_fullScreen.showPanel : g_viewState.showInfoPanel);
     s.Set(L"Use12HourTime", g_viewState.use12HourTime);
-    s.Set(L"ShowThumbStrip", g_viewState.showThumbStrip);
+    s.Set(L"ShowThumbStrip", g_fullScreen.active ? g_fullScreen.showStrip : g_viewState.showThumbStrip);
     s.Set(L"LocationConsent", static_cast<int>(g_viewState.locationConsent));
 }
 
@@ -721,7 +734,9 @@ static void SaveSettings()
 static void SaveWindowPlacement(HWND hwnd)
 {
     RECT rc;
-    if (IsIconic(hwnd))
+    if (g_fullScreen.active)
+        rc = g_fullScreen.placement.rcNormalPosition;
+    else if (IsIconic(hwnd))
     {
         // Küçültülmüşse normal (restored) pozisyonu al
         WINDOWPLACEMENT wp = { sizeof(WINDOWPLACEMENT) };
@@ -1456,7 +1471,9 @@ static void ResetViewState()
     bool            keepStrip    = g_viewState.showThumbStrip;
     float           keepStripH   = g_viewState.stripAnimHeight;
     LocationConsent keepConsent  = g_viewState.locationConsent;
+    bool            keepHidden   = g_viewState.controlsHidden;
     g_viewState = ViewState{};
+    g_viewState.controlsHidden  = keepHidden;
     g_viewState.showInfoPanel   = keepPanel;
     g_viewState.panelAnimWidth  = keepAnimW;
     g_viewState.use12HourTime   = keep12h;
@@ -1465,7 +1482,7 @@ static void ResetViewState()
     g_viewState.locationConsent = keepConsent;
 }
 
-static constexpr wchar_t kEmptyHint[] = L"Drop a photo here to open it";
+static constexpr wchar_t kEmptyHint[] = L"Drop a photo here or press Ctrl+O to open one";
 
 static void ShowNothing(HWND hwnd)
 {
@@ -2787,9 +2804,22 @@ static void Timer_Anim(HWND hwnd)
     }
 }
 
+static void ShowControls(HWND hwnd)
+{
+    if (!g_viewState.controlsHidden) return;
+    g_viewState.controlsHidden = false;
+    SetCursor(LoadCursor(nullptr, IDC_ARROW));
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
 static void Timer_IndexIdle(HWND hwnd)
 {
     KillTimer(hwnd, kIndexIdleTimerID);
+    if (g_fullScreen.active && !IsModalOpen() && GetForegroundWindow() == hwnd)
+    {
+        g_viewState.controlsHidden = true;
+        SetCursor(nullptr);
+    }
     QueryPerformanceCounter(&g_indexFadeLastTime);
     SetTimer(hwnd, kIndexFadeTimerID, kAnimIntervalMs, nullptr);
 }
@@ -3084,6 +3114,143 @@ static bool KeyDown_DeleteDlg(HWND hwnd, WPARAM wParam)
     return true;
 }
 
+static void ToggleFullScreen(HWND hwnd)
+{
+    auto& fs = g_fullScreen;
+    const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    if (!fs.active)
+    {
+        fs.placement.length = sizeof(fs.placement);
+        MONITORINFO mi = { sizeof(mi) };
+        if (!GetWindowPlacement(hwnd, &fs.placement)
+            || !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi)) return;
+        fs.showStrip = g_viewState.showThumbStrip;
+        fs.showPanel = g_viewState.showInfoPanel;
+        fs.active    = true;
+        g_viewState.showThumbStrip = g_viewState.showInfoPanel = false;
+        SetWindowLongPtrW(hwnd, GWL_STYLE, style & ~WS_OVERLAPPEDWINDOW);
+        SetWindowPos(hwnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
+                     mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top,
+                     SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+    }
+    else
+    {
+        fs.active = false;
+        g_viewState.showThumbStrip = fs.showStrip;
+        g_viewState.showInfoPanel  = fs.showPanel;
+        SetWindowLongPtrW(hwnd, GWL_STYLE, style | WS_OVERLAPPEDWINDOW);
+        SetWindowPlacement(hwnd, &fs.placement);
+        SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+        ShowControls(hwnd);
+    }
+    g_viewState.stripAnimHeight = g_viewState.showThumbStrip ? StripLayout::OpenH : 0.0f;
+    g_viewState.panelAnimWidth  = g_viewState.showInfoPanel  ? PanelLayout::Width : 0.0f;
+    ResetIndexIdleTimer(hwnd);
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+// Bottom-up 32-bit DIB; transparency becomes white because most apps ignore alpha in CF_DIB
+static std::vector<uint8_t> MakeDib(const std::vector<uint8_t>& bgraPreMul, UINT w, UINT h)
+{
+    const size_t row = size_t(w) * 4;
+    std::vector<uint8_t> dib(sizeof(BITMAPINFOHEADER) + row * h);
+    auto* bi = reinterpret_cast<BITMAPINFOHEADER*>(dib.data());
+    bi->biSize        = sizeof(*bi);
+    bi->biWidth       = static_cast<LONG>(w);
+    bi->biHeight      = static_cast<LONG>(h);
+    bi->biPlanes      = 1;
+    bi->biBitCount    = 32;
+    bi->biCompression = BI_RGB;
+    bi->biSizeImage   = static_cast<DWORD>(row * h);
+    for (UINT y = 0; y < h; ++y)
+    {
+        const uint8_t* s = &bgraPreMul[row * (h - 1 - y)];
+        uint8_t*       d = &dib[sizeof(*bi) + row * y];
+        for (size_t i = 0; i < row; i += 4)
+        {
+            const int white = 255 - s[i + 3];
+            for (int c = 0; c < 3; ++c) d[i + c] = static_cast<uint8_t>((std::min)(255, s[i + c] + white));
+            d[i + 3] = 255;
+        }
+    }
+    return dib;
+}
+
+static void CopyPhoto(HWND hwnd)
+{
+    if (g_edit.pixels.empty())
+    {
+        if (g_viewState.editIsAnimated) ShowToast(hwnd, L"Animations can't be copied", true);
+        return;
+    }
+    const auto dib = MakeDib(g_edit.pixels, g_edit.width, g_edit.height);
+    bool ok = false;
+    if (HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, dib.size()))
+    {
+        memcpy(GlobalLock(mem), dib.data(), dib.size());
+        GlobalUnlock(mem);
+        if (OpenClipboard(hwnd))
+        {
+            EmptyClipboard();
+            ok = SetClipboardData(CF_DIB, mem) != nullptr;
+            CloseClipboard();
+        }
+        if (!ok) GlobalFree(mem);
+    }
+    ShowToast(hwnd, ok ? L"Photo copied" : L"The photo could not be copied", true);
+}
+
+static void OpenPhotoDialog(HWND hwnd)
+{
+    std::wstring filter = L"Photos";
+    filter.push_back(L'\0');
+    filter += FolderNavigator::DialogPattern();
+    filter.push_back(L'\0');
+
+    std::wstring buf(32768, L'\0');
+    const std::wstring dir = g_navigator ? g_navigator->directory() : std::wstring();
+    OPENFILENAMEW ofn = {};
+    ofn.lStructSize     = sizeof(ofn);
+    ofn.hwndOwner       = hwnd;
+    ofn.lpstrFile       = buf.data();
+    ofn.nMaxFile        = static_cast<DWORD>(buf.size());
+    ofn.lpstrFilter     = filter.c_str();
+    ofn.lpstrInitialDir = dir.empty() ? nullptr : dir.c_str();
+    ofn.Flags           = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY;
+    if (GetOpenFileNameW(&ofn)) OpenDropped(hwnd, { buf.c_str() });
+}
+
+static void ResetZoom(HWND hwnd)
+{
+    g_viewState.zoomTarget = 1.0f;
+    g_viewState.panXTarget = 0.0f;
+    g_viewState.panYTarget = 0.0f;
+    StartZoomAnim(hwnd);
+    ShowZoomIndicator(hwnd);
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+static void ZoomFromKeyboard(HWND hwnd, bool in)
+{
+    RECT rc = {};
+    GetClientRect(hwnd, &rc);
+    ApplyZoom(hwnd, (rc.right - g_viewState.panelAnimWidth) * 0.5f, (rc.bottom - g_viewState.stripAnimHeight) * 0.5f,
+              g_viewState.zoomTarget * (in ? 1.15f : 1.0f / 1.15f));
+    ShowZoomIndicator(hwnd);
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+// Characters, not key codes: + and - sit on different keys in every keyboard layout
+static LRESULT On_WM_CHAR(HWND hwnd, WPARAM ch)
+{
+    if (IsModalOpen()) return 0;
+    if (ch == L'+' || ch == L'=') ZoomFromKeyboard(hwnd, true);
+    else if (ch == L'-')          ZoomFromKeyboard(hwnd, false);
+    else if (ch == L'0')          ResetZoom(hwnd);
+    return 0;
+}
+
 static void CloseViewer(HWND hwnd)
 {
     if (g_isSaving.load()) g_closeAfterSave = true;
@@ -3099,10 +3266,21 @@ static LRESULT On_WM_KEYDOWN(HWND hwnd, WPARAM wParam)
     if (KeyDown_ConvertDlg(hwnd, wParam))    return 0;
     if (KeyDown_DeleteDlg(hwnd, wParam))     return 0;
 
+    const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
     switch (wParam)
     {
     case VK_ESCAPE:
-        CloseViewer(hwnd);
+        if (g_fullScreen.active) ToggleFullScreen(hwnd);
+        else                     CloseViewer(hwnd);
+        break;
+    case VK_F11:
+        ToggleFullScreen(hwnd);
+        break;
+    case 'C':
+        if (ctrl) CopyPhoto(hwnd);
+        break;
+    case 'O':
+        if (ctrl) OpenPhotoDialog(hwnd);
         break;
     case 'W':
         if (GetKeyState(VK_CONTROL) & 0x8000)
@@ -3829,6 +4007,14 @@ static LRESULT On_WM_MOUSEMOVE(HWND hwnd, LPARAM lParam)
 {
     float mx = static_cast<float>(GET_X_LPARAM(lParam));
     float my = static_cast<float>(GET_Y_LPARAM(lParam));
+    // Windows also sends this when only the window under a resting mouse changed
+    static LPARAM lastPos = -1;
+    if (lParam != lastPos)
+    {
+        lastPos = lParam;
+        ShowControls(hwnd);
+        if (g_fullScreen.active) ResetIndexIdleTimer(hwnd);
+    }
     if (MouseMove_CropDialog(hwnd, mx, my))    return 0;
     if (MouseMove_RotateFreeDlg(hwnd, mx, my)) return 0;
     if (MouseMove_ResizeDlg(hwnd, mx, my))     return 0;
@@ -4613,10 +4799,8 @@ static LRESULT On_WM_LBUTTONDBLCLK(HWND hwnd, WPARAM wParam, LPARAM lParam)
     }
     else
     {
-        g_viewState.zoomTarget = 1.0f;
-        g_viewState.panXTarget = 0.0f;
-        g_viewState.panYTarget = 0.0f;
-        StartZoomAnim(hwnd);
+        ResetZoom(hwnd);
+        return 0;
     }
     ShowZoomIndicator(hwnd);
     InvalidateRect(hwnd, nullptr, FALSE);
@@ -5006,6 +5190,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         return On_WM_LBUTTONDBLCLK(hwnd, wParam, lParam);
 
     case WM_SETCURSOR:
+        if (LOWORD(lParam) == HTCLIENT && g_viewState.controlsHidden)
+        {
+            SetCursor(nullptr);
+            return TRUE;
+        }
         if (LOWORD(lParam) == HTCLIENT && g_renderer && g_renderer->IsGpsLinkVisible())
         {
             POINT pt;
@@ -5027,6 +5216,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
     case WM_KEYDOWN:
         return On_WM_KEYDOWN(hwnd, wParam);
+
+    case WM_CHAR:
+        return On_WM_CHAR(hwnd, wParam);
 
     case WM_TIMER:
         return On_WM_TIMER(hwnd, wParam);

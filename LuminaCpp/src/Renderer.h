@@ -194,6 +194,7 @@ struct ViewState
 
     std::wstring toastText;               // short message above the strip; empty = none
     float        toastAlpha    = 0.0f;
+    bool         controlsHidden = false;  // full screen with the mouse resting: only the photo is drawn
 
     // Save bar buton durumları (0=yok, 1=Kaydet, 2=Kaydetme, 3=Ayrı Kaydet)
     int   saveBarHover         = 0;

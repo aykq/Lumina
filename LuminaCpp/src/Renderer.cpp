@@ -1025,12 +1025,12 @@ void Renderer::Render(const ViewState& vs, const ImageInfo* info)
     }
 
     // Overlaylar (arka plandan öne doğru)
-    DrawNavArrows(vs);
+    if (!vs.controlsHidden) DrawNavArrows(vs);
     if (vs.stripAnimHeight > 0.0f) DrawThumbnailStrip(vs);
     DrawIndexBar(vs);
-    DrawStripToggle(vs);
+    if (!vs.controlsHidden) DrawStripToggle(vs);
     if (vs.panelAnimWidth > 0.0f) DrawInfoPanel(vs, info);
-    DrawInfoButton(vs);  // Info panelinin üstünde çizilir
+    if (!vs.controlsHidden) DrawInfoButton(vs);  // Info panelinin üstünde çizilir
     DrawEditToolbar(vs); // Görüntü üstü merkez — hover'da beliren döndür butonları
     DrawSaveBar(vs);     // Alt orta — kaydedilmemiş değişiklik varsa görünür
     DrawToast(vs);

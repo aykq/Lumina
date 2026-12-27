@@ -14,7 +14,8 @@
 static size_t g_iccBytes = 0;
 static std::wstring ApplyIccProfile(uint8_t*, UINT, UINT, const uint8_t*, size_t n, int = 1) { g_iccBytes = n; return {}; }
 static std::wstring IccProfileName(const uint8_t*, size_t) { return L"profile"; }
-static void ParseRawExif(const uint8_t*, size_t, DecodeOutput&) {}
+static size_t g_exifBytes = 0;
+static void ParseRawExif(const uint8_t*, size_t n, DecodeOutput&) { g_exifBytes = n; }
 static std::vector<uint8_t> BrotliInflate(const uint8_t*, size_t) { return {}; }
 static bool DecodeWebP(const std::wstring&, DecodeOutput&) { return false; }
 static bool DecodeHEIF(const std::wstring&, DecodeOutput&, int) { return false; }
@@ -26,6 +27,7 @@ static bool SaveImageJXL(const std::wstring&, const uint8_t*, UINT, UINT, const 
 static bool RepackJpeg(const std::wstring&, const std::wstring&, const std::wstring&) { return false; }
 static bool SaveImageAVIF(const std::wstring&, const uint8_t*, UINT, UINT, const std::vector<uint8_t>&, int) { return false; }
 
+static std::vector<uint8_t> ExtractExifTiff(const std::wstring& srcPath);
 #include "decoder_extract.inc"
 
 static IWICImagingFactory* g_wic;
@@ -186,7 +188,7 @@ TEST("JPEG saved over itself keeps the camera tag and is not rotated twice")
     CHECK(again.cameraMake == L"TestCam");
     CHECK(!Exists(p + L".lumtmp"));
 }
-TEST("converting a JPEG to PNG carries the camera tag and leaves the source alone")
+TEST("converting JPEG to PNG and back carries the camera tag and leaves the source alone")
 {
     auto d = NewTempDir();
     WriteImage(d + L"\\a.jpg", GUID_ContainerFormatJpeg, 16, 8, { std::vector<uint8_t>(128, 90) }, 6, "TestCam");
@@ -199,8 +201,12 @@ TEST("converting a JPEG to PNG carries the camera tag and leaves the source alon
     const std::string orientationUpright("\x01\x12\x00\x03\x00\x00\x00\x01\x00\x01", 10);
     CHECK(ReadAll(d + L"\\b.png").find(orientationUpright) != std::string::npos);
     DecodeOutput out;
+    g_exifBytes = 0;
     REQUIRE(DecodeImage(d + L"\\b.png", out, 0));
     CHECK(out.width == 8 && out.height == 16);
+    CHECK(g_exifBytes > 0);
+    REQUIRE(SaveImage(d + L"\\c.jpg", L"JPEG", out.pixels.data(), out.width, out.height, d + L"\\b.png", SaveOptions{}));
+    CHECK(ReadAll(d + L"\\c.jpg").find("TestCam") != std::string::npos);
 }
 TEST("transparent pixels become white in JPEG, black when asked")
 {

@@ -665,6 +665,17 @@ static int ResolveDecodeThreads(int maxThreads)
     return si.dwNumberOfProcessors > 0 ? static_cast<int>(si.dwNumberOfProcessors) : 1;
 }
 
+static std::vector<uint8_t> ExtractExifTiff(const std::wstring& srcPath);
+
+// WIC does not expose a PNG's eXIf chunk under the paths WicReadFrameMeta asks for
+static void ReadPngExif(const std::wstring& path, DecodeOutput& out)
+{
+    const auto dot = path.rfind(L'.');
+    if (dot == std::wstring::npos || _wcsicmp(path.c_str() + dot, L".png") != 0) return;
+    const auto exif = ExtractExifTiff(path);
+    if (!exif.empty()) ParseRawExif(exif.data(), exif.size(), out);
+}
+
 static std::vector<BYTE> WicReadIccProfile(IWICImagingFactory* wic, IWICBitmapFrameDecode* frame, std::wstring& name)
 {
     std::vector<BYTE> icc;
@@ -793,6 +804,7 @@ static bool DecodeWithWIC(const std::wstring& path, DecodeOutput& out, int maxTh
     UINT16 orientation = 1;
     std::vector<BYTE> wicIccData;
     WicReadFrameMeta(wic, frame, out, orientation, wicIccData);
+    ReadPngExif(path, out);
 
     // Format dönüştürücü: 32bppBGRA (düz alfa) — ICC uygulandıktan sonra manuel premultiply
     IWICFormatConverter* converter = nullptr;
@@ -1114,7 +1126,7 @@ static bool DecodeWebP(const std::wstring& path, DecodeOutput& out)
 }
 
 // ─── HEIF/HEIC decoder ───────────────────────────────────────────────────────
-// Karolu (telefon) fotoğraflar libheif ile paralel çözülür; tek parça ve 10 bit
+// Karolu (telefon) ve saydam fotoğraflar libheif ile çözülür; tek parça ve 10 bit
 // dosyalar Windows HEIF Image Extensions ile. Seçilen yol başarısızsa diğeri denenir.
 
 static bool TryDecodeHEIFWithWIC(const std::wstring& path, DecodeOutput& out)
@@ -1169,25 +1181,27 @@ static bool TryDecodeHEIFWithWIC(const std::wstring& path, DecodeOutput& out)
 
 static bool ExtractMetaHEIF(const std::wstring& path, DecodeOutput& out, std::vector<uint8_t>* iccOut = nullptr);
 
-static bool IsTiled8BitHEIF(const std::wstring& path)
+static bool PreferLibheif(const std::wstring& path)
 {
     auto data = ReadFileBytes(path);
     if (data.empty()) return false;
 
-    bool tiled = false;
+    bool prefer = false;
     heif_context* ctx = heif_context_alloc();
     heif_image_handle* handle = nullptr;
     if (heif_context_read_from_memory_without_copy(ctx, data.data(), data.size(), nullptr).code == heif_error_Ok
         && heif_context_get_primary_image_handle(ctx, &handle).code == heif_error_Ok)
     {
         heif_image_tiling tiling{};
-        tiled = heif_image_handle_get_image_tiling(handle, 1, &tiling).code == heif_error_Ok
-             && tiling.num_columns * tiling.num_rows > 1
-             && heif_image_handle_get_luma_bits_per_pixel(handle) == 8;
+        const bool tiled = heif_image_handle_get_image_tiling(handle, 1, &tiling).code == heif_error_Ok
+                        && tiling.num_columns * tiling.num_rows > 1;
+        // The Windows decoder drops the alpha channel
+        prefer = (tiled || heif_image_handle_has_alpha_channel(handle))
+              && heif_image_handle_get_luma_bits_per_pixel(handle) == 8;
         heif_image_handle_release(handle);
     }
     heif_context_free(ctx);
-    return tiled;
+    return prefer;
 }
 
 static bool DecodeHEIFWithWIC(const std::wstring& path, DecodeOutput& out, int maxThreads)
@@ -1338,10 +1352,10 @@ static bool DecodeHEIFWithLibheif(const std::wstring& path, DecodeOutput& out, i
 
 static bool DecodeHEIF(const std::wstring& path, DecodeOutput& out, int maxThreads)
 {
-    const bool tiled = IsTiled8BitHEIF(path);
-    if (tiled && DecodeHEIFWithLibheif(path, out, maxThreads)) return true;
+    const bool libheifFirst = PreferLibheif(path);
+    if (libheifFirst && DecodeHEIFWithLibheif(path, out, maxThreads)) return true;
     if (DecodeHEIFWithWIC(path, out, maxThreads)) return true;
-    return !tiled && DecodeHEIFWithLibheif(path, out, maxThreads);
+    return !libheifFirst && DecodeHEIFWithLibheif(path, out, maxThreads);
 }
 
 // ─── JXL decoder (libjxl) ────────────────────────────────────────────────────
@@ -1658,6 +1672,7 @@ static bool ExtractMetaWIC(const std::wstring& path, DecodeOutput& out)
     UINT16 orientation = 1;
     std::vector<BYTE> iccData;
     WicReadFrameMeta(wic, frame, out, orientation, iccData);
+    ReadPngExif(path, out);
 
     // 90/270 dönüşünde w ve h yer değiştirir (tam decode ile aynı sonuç)
     if (orientation == 5 || orientation == 6 || orientation == 7 || orientation == 8)
@@ -3424,7 +3439,7 @@ static bool SaveImageAVIF(const std::wstring& path, const uint8_t* bgraStraight,
     if (!encoder) { avifImageDestroy(img); return false; }
     encoder->quality      = quality > 0 ? quality : 80;
     encoder->qualityAlpha = 100;  // AVIF_QUALITY_LOSSLESS
-    encoder->speed        = AVIF_SPEED_DEFAULT;
+    encoder->speed        = 6;  // the codec default takes ~45 s for a 12 MP photo
     encoder->autoTiling   = AVIF_TRUE;  // lets libaom actually use several threads
     SYSTEM_INFO avifSi{};
     GetSystemInfo(&avifSi);
@@ -3493,18 +3508,17 @@ static bool EncodeToFile(const std::wstring& path, const std::wstring& format,
 
     if (format == L"JPEG")
     {
-        // WIC turns a TIFF source's blocks into an orientation-only APP1, which would block the EXIF insert below
-        bool srcTiff = false;
+        // WIC turns any other source's blocks into an orientation-only APP1, which would block the EXIF insert below
+        bool srcJpeg = false;
         HANDLE hs = CreateFileW(sourcePath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
         if (hs != INVALID_HANDLE_VALUE)
         {
-            uint8_t sig[4] = {};
+            uint8_t sig[2] = {};
             DWORD got = 0;
-            srcTiff = ReadFile(hs, sig, 4, &got, nullptr) && got == 4 &&
-                      (memcmp(sig, "II\x2a\0", 4) == 0 || memcmp(sig, "MM\0\x2a", 4) == 0);
+            srcJpeg = ReadFile(hs, sig, 2, &got, nullptr) && got == 2 && sig[0] == 0xFF && sig[1] == 0xD8;
             CloseHandle(hs);
         }
-        if (!SaveImageWIC(path, GUID_ContainerFormatJpeg, px, width, height, srcTiff ? L"" : sourcePath, opts.quality)) return false;
+        if (!SaveImageWIC(path, GUID_ContainerFormatJpeg, px, width, height, srcJpeg ? sourcePath : L"", opts.quality)) return false;
         auto bytes = ReadFileBytes(path);
         if (bytes.empty()) return false;
         bool changed = JpegStripIcc(bytes);

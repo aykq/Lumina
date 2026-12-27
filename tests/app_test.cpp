@@ -27,7 +27,7 @@ namespace fake {
     std::wstring dialogAnswer;
     DWORD dialogFilter = 0;
     int messageBoxAnswer = IDNO, messageBoxes = 0;
-    bool ctrl = false;
+    bool ctrl = false, shift = false;
     std::wstring title;
 
     BOOL Post(HWND, UINT msg, WPARAM, LPARAM l)
@@ -73,7 +73,7 @@ namespace fake {
     UINT_PTR SetTimerF(HWND, UINT_PTR id, UINT, TIMERPROC) { return id; }
     BOOL KillTimerF(HWND, UINT_PTR) { return TRUE; }
     BOOL SetTitle(HWND, LPCWSTR t) { title = t; return TRUE; }
-    SHORT KeyState(int k) { return (k == VK_CONTROL && ctrl) ? SHORT(0x8000) : SHORT(0); }
+    SHORT KeyState(int k) { return (k == VK_CONTROL && ctrl) || (k == VK_SHIFT && shift) ? SHORT(0x8000) : SHORT(0); }
     int destroys = 0;
     BOOL Destroy(HWND) { ++destroys; return TRUE; }
 }
@@ -194,7 +194,7 @@ static std::wstring Open(const wchar_t* name, std::initializer_list<const wchar_
     g_screen.clear();
     fake::recycled.clear();
     fake::deleteFails = false;
-    fake::ctrl = false;
+    fake::ctrl = fake::shift = false;
     fake::dialogAnswer.clear();
     fake::dialogFilter = 0;
     fake::messageBoxes = 0;
@@ -620,6 +620,65 @@ TEST("Save on a file that cannot be overwritten asks for a new name instead")
     REQUIRE(g_saves.size() == 1);
     CHECK(g_saves[0].path == d + L"\\copy.png");
     CHECK(g_edit.filePath == d + L"\\copy.png" && !g_edit.isDirty);
+}
+TEST("Ctrl+Shift+S opens Convert, S alone or with only Ctrl does not")
+{
+    Open(L"a.jpg");
+    Key('S');
+    CHECK(!g_viewState.showConvertDialog);
+    fake::ctrl = true;
+    Key('S');
+    CHECK(!g_viewState.showConvertDialog);
+    fake::shift = true;
+    Key('S');
+    CHECK(g_viewState.showConvertDialog);
+}
+TEST("Convert remembers the last format and each format's quality, a cancel changes nothing")
+{
+    enum { JPEG = 0, WEBP = 2, AVIF = 7 };
+    fake::registry.clear();
+    auto d = Open(L"a.jpg");
+    DoOpenConvertDialog(nullptr);
+    CHECK(g_viewState.convertFormat == 1);
+    SelectConvertFormat(WEBP);
+    ConvertDlgAdjust(3);
+    SelectConvertFormat(AVIF);
+    CHECK(g_viewState.convertQuality == 80);
+    SelectConvertFormat(WEBP);
+    CHECK(g_viewState.convertQuality == 85);
+    Key(VK_RETURN);
+    CHECK(fake::registry.empty());
+    fake::dialogAnswer = d + L"\\out";
+    Key(VK_RETURN);
+    REQUIRE(Pump(WM_SAVE_DONE));
+    CHECK(g_viewState.toastText == L"Saved as out.webp");
+    Open(L"a.jpg");
+    DoOpenConvertDialog(nullptr);
+    CHECK(g_viewState.convertFormat == WEBP && g_viewState.convertQuality == 85);
+    fake::registry[L"ConvertFormat"] = JPEG;
+    fake::registry[L"ConvertQualityWebP"] = 900;
+    CloseConvertDialog(nullptr);
+    DoOpenConvertDialog(nullptr);
+    CHECK(g_viewState.convertFormat == 1);
+    SelectConvertFormat(WEBP);
+    CHECK(g_viewState.convertQuality == 90);
+    fake::registry[L"ConvertFormat"] = 99;
+    CloseConvertDialog(nullptr);
+    DoOpenConvertDialog(nullptr);
+    CHECK(g_viewState.convertFormat == 1);
+    fake::registry.clear();
+}
+TEST("a failed Convert drops the progress message and warns")
+{
+    auto d = Open(L"a.jpg");
+    g_saveResult = false;
+    DoOpenConvertDialog(nullptr);
+    fake::dialogAnswer = d + L"\\out";
+    Key(VK_RETURN);
+    CHECK(g_viewState.toastText == L"Converting…");
+    REQUIRE(Pump(WM_SAVE_DONE));
+    CHECK(g_viewState.toastText.empty() && g_viewState.noticeKind == 1);
+    fake::registry.clear();
 }
 TEST("Convert writes the photo it was opened for even if the view moves behind the dialog")
 {

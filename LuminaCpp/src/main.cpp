@@ -58,6 +58,7 @@ static constexpr UINT_PTR kTooltipFadeTimerID     = 14; // tooltip fade-in anima
 static constexpr UINT_PTR kDialogFadeTimerID      = 16; // modal dialog fade-in
 static constexpr UINT_PTR kSaveBarFadeTimerID     = 17; // save bar fade-in
 static constexpr UINT_PTR kEditMoreFadeTimerID    = 18; // araçlar paneli genişleme animasyonu
+static constexpr UINT_PTR kToastTimerID           = 20;
 static constexpr UINT_PTR kMapAttribTimerID       = 19; // harita "i" butonunda hover bekle → OSM atfını aç
 
 // Animasyon timer aralığı — 7ms ≈ 143fps (timeBeginPeriod(1) ile hassas çalışır)
@@ -2416,6 +2417,83 @@ static void DoSaveAs(HWND hwnd)
     }).detach();
 }
 
+static ULONGLONG g_toastFadeStart = 0;
+
+static void ShowToast(HWND hwnd, std::wstring text, bool autoHide)
+{
+    KillTimer(hwnd, kToastTimerID);
+    g_viewState.toastText  = std::move(text);
+    g_viewState.toastAlpha = g_viewState.toastText.empty() ? 0.0f : 1.0f;
+    g_toastFadeStart = 0;
+    if (autoHide) SetTimer(hwnd, kToastTimerID, 2500, nullptr);
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+static void Timer_Toast(HWND hwnd)
+{
+    const ULONGLONG now = GetTickCount64();
+    if (!g_toastFadeStart)
+    {
+        g_toastFadeStart = now;
+        SetTimer(hwnd, kToastTimerID, kAnimIntervalMs, nullptr);
+        return;
+    }
+    g_viewState.toastAlpha = 1.0f - static_cast<float>(now - g_toastFadeStart) / 400.0f;
+    if (g_viewState.toastAlpha <= 0.0f) ShowToast(hwnd, L"", false);
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+static int g_convertQuality[kConvertFormatCount] = {};
+static bool ExtMatchesConvertFormat(const std::wstring& ext, const ConvertFormatInfo& fi);
+
+static std::wstring ConvertQualityKey(int format)
+{
+    return std::wstring(L"ConvertQuality") + kConvertFormats[format].format;
+}
+
+static void LoadConvertSettings()
+{
+    Settings s(false);
+    int val;
+    for (int i = 0; i < kConvertFormatCount; ++i)
+    {
+        const int def = kConvertFormats[i].defaultQuality;
+        g_convertQuality[i] = def > 0 && s.Get(ConvertQualityKey(i).c_str(), val) && val >= 1 && val <= 100 ? val : def;
+    }
+    if (s.Get(L"ConvertFormat", val) && val >= 0 && val < kConvertFormatCount
+        && !ExtMatchesConvertFormat(g_edit.filePath.substr(g_edit.filePath.rfind(L'.') + 1), kConvertFormats[val]))
+        g_viewState.convertFormat = val;
+    g_viewState.convertLossless     = s.Get(L"ConvertLossless", val) && val == 1;
+    g_viewState.convertFlattenBlack = s.Get(L"ConvertBlackFill", val) && val == 1;
+    g_viewState.convertQuality      = g_convertQuality[g_viewState.convertFormat];
+}
+
+static void SaveConvertSettings()
+{
+    const int f = g_viewState.convertFormat;
+    Settings s(true);
+    s.Set(L"ConvertFormat", f);
+    if (kConvertFormats[f].defaultQuality > 0)
+        s.Set(ConvertQualityKey(f).c_str(), g_viewState.convertQuality);
+    s.Set(L"ConvertLossless", g_viewState.convertLossless);
+    s.Set(L"ConvertBlackFill", g_viewState.convertFlattenBlack);
+}
+
+static void SelectConvertFormat(int format)
+{
+    if (format == g_viewState.convertFormat) return;
+    g_convertQuality[g_viewState.convertFormat] = g_viewState.convertQuality;
+    g_viewState.convertFormat  = format;
+    g_viewState.convertQuality = g_convertQuality[format];
+}
+
+static bool IsModalOpen()
+{
+    return g_viewState.showResizeDialog || g_viewState.showRotateFreeDialog
+        || g_viewState.showCropDialog   || g_viewState.showDeleteConfirmDialog
+        || g_viewState.showUnsavedWarningDialog || g_viewState.showConvertDialog;
+}
+
 static void DoOpenConvertDialog(HWND hwnd)
 {
     if (g_edit.pixels.empty() || g_viewState.editIsAnimated) return;
@@ -2427,9 +2505,7 @@ static void DoOpenConvertDialog(HWND hwnd)
 
     const bool srcIsJpeg = _wcsicmp(g_edit.format.c_str(), L"JPEG") == 0;
     g_viewState.convertFormat        = srcIsJpeg ? 1 : 0;
-    g_viewState.convertQuality       = kConvertFormats[g_viewState.convertFormat].defaultQuality;
-    g_viewState.convertLossless      = false;
-    g_viewState.convertFlattenBlack  = false;
+    LoadConvertSettings();
     g_viewState.convertHasAlpha      = hasAlpha;
     g_viewState.convertDlgHoverBtn   = 0;
     g_viewState.convertDlgPressedBtn = 0;
@@ -2531,8 +2607,10 @@ static void DoConvertConfirmed(HWND hwnd)
     const std::wstring target = ShowConvertSaveDialog(hwnd, srcPath, fi);
     if (target.empty()) return;
 
+    SaveConvertSettings();
     CloseConvertDialog(hwnd);
     SetWindowTextW(hwnd, L"Converting… — Lumina");
+    ShowToast(hwnd, L"Converting…", false);
 
     g_isSaving.store(true);
     auto* r      = new SaveDoneResult();
@@ -2561,6 +2639,17 @@ static bool IsSystemDarkMode()
         L"AppsUseLightTheme",
         RRF_RT_REG_DWORD, nullptr, &value, &size);
     return value == 0; // 0 = koyu tema
+}
+
+// Popup menus have no documented dark mode; uxtheme ordinal 135 is SetPreferredAppMode since build 18362
+static void AllowDarkMenus()
+{
+    using SetPreferredAppMode = int (WINAPI*)(int);
+    HMODULE ux = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!ux) return;
+    if (GetProcAddress(ux, MAKEINTRESOURCEA(136)))
+        if (auto set = reinterpret_cast<SetPreferredAppMode>(GetProcAddress(ux, MAKEINTRESOURCEA(135))))
+            set(1);  // AllowDark: follow the system theme
 }
 
 static void ApplyTitleBarTheme(HWND hwnd)
@@ -2889,6 +2978,7 @@ static LRESULT On_WM_TIMER(HWND hwnd, WPARAM wParam)
     else if (wParam == kSaveBarFadeTimerID)      Timer_SaveBarFade(hwnd);
     else if (wParam == kEditMoreFadeTimerID)     Timer_EditMoreFade(hwnd);
     else if (wParam == kDirChangeTimerID)        Timer_DirChange(hwnd);
+    else if (wParam == kToastTimerID)            Timer_Toast(hwnd);
     return 0;
 }
 
@@ -3053,7 +3143,44 @@ static LRESULT On_WM_KEYDOWN(HWND hwnd, WPARAM wParam)
     case VK_DELETE:
         DoDelete(hwnd);
         break;
+    case 'S':
+        if ((GetKeyState(VK_CONTROL) & 0x8000) && (GetKeyState(VK_SHIFT) & 0x8000))
+            DoOpenConvertDialog(hwnd);
+        break;
     }
+    return 0;
+}
+
+static LRESULT On_WM_CONTEXTMENU(HWND hwnd, LPARAM lParam)
+{
+    if (IsModalOpen() || g_isSaving.load() || GetCapture() == hwnd
+        || g_edit.pixels.empty() || g_viewState.editIsAnimated) return 0;
+
+    RECT rc;
+    GetClientRect(hwnd, &rc);
+    rc.right  -= static_cast<LONG>(g_viewState.panelAnimWidth);
+    rc.bottom -= static_cast<LONG>(g_viewState.stripAnimHeight);
+
+    POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+    if (pt.x == -1 && pt.y == -1)  // Menu key or Shift+F10
+    {
+        pt = { rc.right / 2, rc.bottom / 2 };
+        ClientToScreen(hwnd, &pt);
+    }
+    else
+    {
+        POINT client = pt;
+        ScreenToClient(hwnd, &client);
+        if (!PtInRect(&rc, client)) return 0;
+    }
+
+    constexpr UINT kConvertCmd = 1;
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return 0;
+    AppendMenuW(menu, MF_STRING, kConvertCmd, L"Convert…\tCtrl+Shift+S");
+    const UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr);
+    DestroyMenu(menu);
+    if (cmd == kConvertCmd) DoOpenConvertDialog(hwnd);
     return 0;
 }
 
@@ -3945,12 +4072,7 @@ static LRESULT LBUp_ConvertDlg(HWND hwnd, float mx, float my)
         else if (pressed == 6)                 g_viewState.convertFlattenBlack = !g_viewState.convertFlattenBlack;
         else if (pressed >= 10 && pressed < 10 + kConvertFormatCount)
         {
-            const int idx = pressed - 10;
-            if (idx != g_viewState.convertFormat)
-            {
-                g_viewState.convertFormat  = idx;
-                g_viewState.convertQuality = kConvertFormats[idx].defaultQuality;
-            }
+            SelectConvertFormat(pressed - 10);
         }
     }
     InvalidateRect(hwnd, nullptr, FALSE);
@@ -4447,9 +4569,7 @@ static LRESULT On_WM_LBUTTONDBLCLK(HWND hwnd, WPARAM wParam, LPARAM lParam)
     float cx = static_cast<float>(GET_X_LPARAM(lParam));
     float cy = static_cast<float>(GET_Y_LPARAM(lParam));
 
-    if (g_viewState.showResizeDialog || g_viewState.showRotateFreeDialog ||
-        g_viewState.showCropDialog   || g_viewState.showDeleteConfirmDialog ||
-        g_viewState.showUnsavedWarningDialog || g_viewState.showConvertDialog)
+    if (IsModalOpen())
         return SendMessage(hwnd, WM_LBUTTONDOWN, wParam, lParam);
 
     if (g_renderer && g_renderer->IsEditToolbarVisible() && !g_viewState.editIsAnimated)
@@ -4587,9 +4707,11 @@ static LRESULT On_WM_SAVE_DONE(HWND hwnd, LPARAM lParam)
         {
             ReloadIfShown(hwnd, r->savedPath);
             SetTimer(hwnd, kDirChangeTimerID, 200, nullptr);
+            ShowToast(hwnd, L"Saved as " + r->savedPath.substr(r->savedPath.find_last_of(L"\\/") + 1), true);
         }
         else
         {
+            ShowToast(hwnd, L"", false);
             g_viewState.noticeKind = 1;
             g_viewState.showUnsavedWarningDialog = true;
             g_viewState.deleteDlgHoverBtn   = 0;
@@ -4800,6 +4922,7 @@ static LRESULT On_WM_DESTROY(HWND hwnd)
     KillTimer(hwnd, kSaveBarFadeTimerID);
     KillTimer(hwnd, kEditMoreFadeTimerID);
     KillTimer(hwnd, kDirChangeTimerID);
+    KillTimer(hwnd, kToastTimerID);
     StopLocationPrefetchThread();
     SaveLocationCache();
     StopDirectoryWatcher();
@@ -4884,6 +5007,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     case WM_KEYDOWN:
         return On_WM_KEYDOWN(hwnd, wParam);
 
+    case WM_CONTEXTMENU:
+        return On_WM_CONTEXTMENU(hwnd, lParam);
+
     case WM_TIMER:
         return On_WM_TIMER(hwnd, wParam);
 
@@ -4951,6 +5077,7 @@ int WINAPI WinMain(
     if (!exeLength || exeLength >= exePath.size()) return 1;
     exePath.resize(exeLength);
     g_portableData = PortableDataDirectory(exePath);
+    AllowDarkMenus();
     LoadSettings();
     LoadLocationCache();
     StartLocationPrefetchThread();

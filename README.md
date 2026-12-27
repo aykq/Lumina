@@ -26,7 +26,7 @@ Lumina is a native Windows photo viewer built with C++23, Win32, and Direct2D. I
 - **Prefetch cache**: ±2-photo lookahead for instant folder navigation
 - **Filmstrip bar**: scrollable thumbnail strip at the bottom (toggle with **F**)
 - **Photo editing**: 90° rotation, free-angle horizon correction, crop (free + fixed ratio 1:1 / 4:3 / 16:9 / …), resize
-- **Format conversion**: the ⇄ toolbar button saves a copy as JPEG, PNG, WebP, HEIC, BMP, TIFF, JPEG XL, or AVIF with per-format quality settings; EXIF and GPS data are carried over and the original stays untouched
+- **Format conversion**: the ⇄ toolbar button, the right-click menu or `Ctrl+Shift+S` saves a copy as JPEG, PNG, WebP, HEIC, BMP, TIFF, JPEG XL, or AVIF with per-format quality settings that are remembered; EXIF and GPS data are carried over and the original stays untouched
 - **Explorer thumbnails**: `LuminaShell.dll` adds thumbnail support for HEIC, JXL, AVIF, and WebP
 - **Multi-instance**: every Explorer double-click opens an independent, isolated window
 
@@ -80,6 +80,7 @@ The installer is not Authenticode-signed. Windows Defender SmartScreen may show 
 | `Ctrl+←` / `Ctrl+→` | Rotate 90° CCW / CW |
 | `[` / `]` | Rotate 90° CCW / CW (alternate) |
 | `Delete` | Delete current photo |
+| `Ctrl+Shift+S` | Convert format |
 | `I` | Toggle info / metadata panel |
 | `F` | Toggle filmstrip bar |
 | `T` | Toggle 12 h / 24 h time format |

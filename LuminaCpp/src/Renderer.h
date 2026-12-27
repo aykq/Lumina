@@ -31,6 +31,7 @@ struct ConvertFormatInfo
     const wchar_t* ext;
     int            defaultQuality;
 };
+// The index is saved in the user's settings: append new formats, never reorder
 inline constexpr ConvertFormatInfo kConvertFormats[] = {
     { L"JPEG", L"JPEG", L"jpg",  92 },
     { L"PNG",  L"PNG",  L"png",   0 },
@@ -188,6 +189,9 @@ struct ViewState
     int   convertDlgHoverBtn   = 0;
     int   convertDlgPressedBtn = 0;
     bool  editBtnConvertPressed = false;
+
+    std::wstring toastText;               // short message above the strip; empty = none
+    float        toastAlpha    = 0.0f;
 
     // Save bar buton durumları (0=yok, 1=Kaydet, 2=Kaydetme, 3=Ayrı Kaydet)
     int   saveBarHover         = 0;
@@ -405,6 +409,7 @@ private:
     // Yeniden boyutlandır dialogu
     void DrawResizeDialog(const ViewState& vs);
     void DrawConvertDialog(const ViewState& vs);
+    void DrawToast(const ViewState& vs);
     // Serbest döndürme dialogu
     void DrawRotateFreeDialog(const ViewState& vs);
     // Kırpma dialogu

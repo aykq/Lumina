@@ -1033,6 +1033,7 @@ void Renderer::Render(const ViewState& vs, const ImageInfo* info)
     DrawInfoButton(vs);  // Info panelinin üstünde çizilir
     DrawEditToolbar(vs); // Görüntü üstü merkez — hover'da beliren döndür butonları
     DrawSaveBar(vs);     // Alt orta — kaydedilmemiş değişiklik varsa görünür
+    DrawToast(vs);
     DrawDeleteConfirmDialog(vs, info); // Modal dialog — en üst katman
     DrawResizeDialog(vs);              // Resize modal — en üst katman
     DrawConvertDialog(vs);
@@ -1968,6 +1969,53 @@ void Renderer::DrawResizeDialog(const ViewState& vs)
 
     if (dlayer)
         m_renderTarget->PopLayer();
+}
+
+void Renderer::DrawToast(const ViewState& vs)
+{
+    if (vs.toastText.empty() || vs.toastAlpha <= 0.01f) return;
+    if (!m_dwriteFactory || !m_btnFormat || !m_panelBgBrush || !m_separatorBrush || !m_whiteBrush) return;
+
+    constexpr float kH    = 36.0f;
+    constexpr float kPadX = 16.0f;
+    const D2D1_SIZE_F sz = m_renderTarget->GetSize();
+    const float availW   = sz.width - vs.panelAnimWidth;
+    const float maxText  = min(420.0f, availW - 2.0f * (kPadX + 16.0f));
+    if (maxText < 40.0f) return;
+
+    IDWriteTextLayout* layout = nullptr;
+    if (FAILED(m_dwriteFactory->CreateTextLayout(vs.toastText.c_str(), static_cast<UINT32>(vs.toastText.size()),
+                                                 m_btnFormat, maxText, kH, &layout))) return;
+    layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    IDWriteInlineObject* ellipsis = nullptr;
+    if (SUCCEEDED(m_dwriteFactory->CreateEllipsisTrimmingSign(m_btnFormat, &ellipsis)))
+    {
+        const DWRITE_TRIMMING trim = { DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
+        layout->SetTrimming(&trim, ellipsis);
+        ellipsis->Release();
+    }
+    DWRITE_TEXT_METRICS tm{};
+    layout->GetMetrics(&tm);
+    const float textW = min(maxText, tm.width + 1.0f);
+    layout->SetMaxWidth(textW);
+
+    const float bottom = sz.height - vs.stripAnimHeight - 16.0f - (vs.editDirty ? 60.0f : 0.0f);
+    const float left   = (availW - textW) * 0.5f - kPadX;
+    const D2D1_ROUNDED_RECT rr = {
+        D2D1::RectF(left, bottom - kH, left + textW + 2.0f * kPadX, bottom), 8.0f, 8.0f };
+
+    ID2D1SolidColorBrush* brushes[] = { m_panelBgBrush, m_separatorBrush, m_whiteBrush };
+    float saved[3];
+    for (int i = 0; i < 3; ++i)
+    {
+        saved[i] = brushes[i]->GetOpacity();
+        brushes[i]->SetOpacity(saved[i] * vs.toastAlpha);
+    }
+    m_renderTarget->FillRoundedRectangle(rr, m_panelBgBrush);
+    m_renderTarget->DrawRoundedRectangle(rr, m_separatorBrush, 1.0f);
+    m_renderTarget->DrawTextLayout(D2D1::Point2F(left + kPadX, bottom - kH), layout, m_whiteBrush);
+    for (int i = 0; i < 3; ++i) brushes[i]->SetOpacity(saved[i]);
+    layout->Release();
 }
 
 void Renderer::DrawConvertDialog(const ViewState& vs)

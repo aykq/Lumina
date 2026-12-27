@@ -46,6 +46,19 @@ static std::vector<std::wstring> ScanDirectory(const std::wstring& dir)
     return files;
 }
 
+bool FolderNavigator::IsSupported(const std::wstring& path)
+{
+    return IsSupportedExtension(path);
+}
+
+std::wstring FolderNavigator::FirstPhotoIn(const std::wstring& dir)
+{
+    std::wstring d = dir;
+    while (!d.empty() && d.back() == L'\\') d.pop_back();
+    const auto files = ScanDirectory(d);
+    return files.empty() ? std::wstring() : files.front();
+}
+
 FolderNavigator::FolderNavigator(const std::wstring& openedPath)
 {
     std::wstring filePath = openedPath;

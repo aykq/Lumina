@@ -186,6 +186,8 @@ struct ViewState
     bool  convertLossless      = false;
     bool  convertFlattenBlack  = false;
     bool  convertHasAlpha      = false;
+    JpegRepack convertRepack       = JpegRepack::None;  // what the open file allows
+    bool       convertLosslessJpeg = true;
     int   convertDlgHoverBtn   = 0;
     int   convertDlgPressedBtn = 0;
     bool  editBtnConvertPressed = false;
@@ -200,7 +202,7 @@ struct ViewState
     // Silme onay dialogu
     bool  showDeleteConfirmDialog  = false;  // "Geri Dönüşüm Kutusu'na taşı?" onay ekranı
     bool  showUnsavedWarningDialog = false;  // "Kaydedilmemiş değişiklik" uyarı ekranı
-    int   noticeKind               = 0;      // 1 = conversion failed, 2 = save failed; reset to 0 wherever the unsaved warning is raised
+    int   noticeKind               = 0;      // 1 = conversion failed, 2 = save failed, 3 = lossless repack failed; reset to 0 wherever the unsaved warning is raised
     int   deleteDlgHoverBtn        = 0;      // 0=yok, 1=İptal/Tamam, 2=Sil
     int   deleteDlgPressedBtn      = 0;      // basılı buton (press highlight)
 
@@ -224,6 +226,13 @@ struct ViewState
     float dialogAlpha      = 1.0f;  // modal dialog fade-in (0=gizli, 1=tam görünür)
     float saveBarAlpha     = 0.0f;  // save bar fade-in (0=gizli, 1=tam görünür)
 };
+
+inline bool CanRepackJpeg(const ViewState& vs)
+{
+    const wchar_t* fmt = kConvertFormats[vs.convertFormat].format;
+    return (vs.convertRepack == JpegRepack::ToJxl   && wcscmp(fmt, L"JXL") == 0)
+        || (vs.convertRepack == JpegRepack::FromJxl && wcscmp(fmt, L"JPEG") == 0);
+}
 
 // Renderer: Direct2D render target yönetimi + WIC görüntü yükleme
 // Görev: pencereye GPU üzerinden çizim yapmak

@@ -1632,7 +1632,8 @@ void Renderer::DrawDeleteConfirmDialog(const ViewState& vs, const ImageInfo* inf
     // Başlık
     const bool convertFailed = isWarning && vs.noticeKind == 1;
     const bool saveFailed    = isWarning && vs.noticeKind == 2;
-    const wchar_t* title   = convertFailed ? L"Conversion Failed"
+    const bool repackFailed  = isWarning && vs.noticeKind == 3;
+    const wchar_t* title   = convertFailed || repackFailed ? L"Conversion Failed"
                            : saveFailed    ? L"Save Failed"
                            : isWarning     ? L"Cannot Delete" : L"Delete Photo";
     D2D1_RECT_F titleRect  = D2D1::RectF(dlgLeft + kPadX, dlgTop + kPadY,
@@ -1647,6 +1648,11 @@ void Renderer::DrawDeleteConfirmDialog(const ViewState& vs, const ImageInfo* inf
     {
         msg = L"The image could not be converted.\n"
               L"Check the destination and try again.";
+    }
+    else if (repackFailed)
+    {
+        msg = L"A lossless copy could not be made.\n"
+              L"Try again with Lossless turned off.";
     }
     else if (saveFailed)
     {
@@ -2103,7 +2109,9 @@ void Renderer::DrawConvertDialog(const ViewState& vs)
     const bool isWebP = (wcscmp(fi.format, L"WebP") == 0);
     const bool isJpeg = (wcscmp(fi.format, L"JPEG") == 0);
     const bool hasQuality = fi.defaultQuality > 0;
-    const bool qualityActive = hasQuality && !(isWebP && vs.convertLossless);
+    const bool canRepack = CanRepackJpeg(vs);
+    const bool repack    = canRepack && vs.convertLosslessJpeg;
+    const bool qualityActive = hasQuality && !(isWebP && vs.convertLossless) && !repack;
 
     const float labelX = dlgLeft + kPadX;
     const float labelW = 90.0f;
@@ -2154,15 +2162,17 @@ void Renderer::DrawConvertDialog(const ViewState& vs)
     else
     {
         D2D1_RECT_F r = D2D1::RectF(labelX, row1Top, dlgRight - kPadX, row1Top + kRowH);
-        const wchar_t* msg = L"Lossless: no quality setting.";
+        const wchar_t* msg = !repack ? L"Lossless: no quality setting."
+            : isJpeg ? L"Restores the original JPEG, byte for byte."
+                     : L"Smaller file, same photo. Can be turned back into this JPEG.";
         m_renderTarget->DrawText(msg, static_cast<UINT32>(wcslen(msg)), m_labelFormat, r, m_grayBrush);
     }
 
-    if (isWebP)
+    if (isWebP || canRepack)
     {
         DrawLabel(row2Top, L"Mode");
         DrawToggle(m_convertDlgLosslessRect, labelX + labelW + 4.0f, row2Top, 90.0f,
-                   L"Lossless", 5, vs.convertLossless);
+                   L"Lossless", 5, canRepack ? vs.convertLosslessJpeg : vs.convertLossless);
     }
     else if (isJpeg && vs.convertHasAlpha)
     {

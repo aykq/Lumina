@@ -106,6 +106,9 @@ struct SaveCall { std::wstring path, format, source; std::vector<uint8_t> pixels
 static std::vector<SaveCall> g_saves;
 static bool g_saveResult = true;
 static bool g_canOverwrite = true;
+static SaveOptions g_saveOpts;
+static JpegRepack g_repack = JpegRepack::None;
+JpegRepack DetectJpegRepack(const std::wstring&) { return g_repack; }
 bool CanOverwriteImage(const std::wstring&, const std::wstring&) { return g_canOverwrite; }
 
 bool DecodeImage(const std::wstring& path, DecodeOutput& out, int)
@@ -123,8 +126,9 @@ bool DecodeImageForThumbnail(const std::wstring&, UINT, std::vector<uint8_t>&, U
 bool ScaleToThumbnail(const std::vector<uint8_t>&, UINT, UINT, UINT, std::vector<uint8_t>&, UINT&, UINT&) { return false; }
 bool DecodePngToPixels(const uint8_t*, size_t, std::vector<uint8_t>&, UINT&, UINT&) { return false; }
 bool SaveImage(const std::wstring& path, const std::wstring& format, const uint8_t* px, UINT w, UINT h,
-               const std::wstring& source, const SaveOptions&)
+               const std::wstring& source, const SaveOptions& opts)
 {
+    g_saveOpts = opts;
     while (g_blockSave) Sleep(1);
     g_saves.push_back({ path, format, source, std::vector<uint8_t>(px, px + size_t(w) * h * 4), w, h });
     return g_saveResult;
@@ -189,6 +193,8 @@ static std::wstring Open(const wchar_t* name, std::initializer_list<const wchar_
     g_saves.clear();
     g_saveResult = true;
     g_canOverwrite = true;
+    g_repack = JpegRepack::None;
+    g_bgStarted = true;  // no prefetch: every photo must arrive through WM_DECODE_DONE
     g_closeAfterSave = false;
     fake::duringDialog = nullptr;
     g_screen.clear();
@@ -667,6 +673,82 @@ TEST("Convert remembers the last format and each format's quality, a cancel chan
     DoOpenConvertDialog(nullptr);
     CHECK(g_viewState.convertFormat == 1);
     fake::registry.clear();
+}
+TEST("Convert repacks a JPEG as JXL without loss, but never an edited one or with Lossless off")
+{
+    enum { JPEG = 0, JXL = 6 };
+    fake::registry.clear();
+    auto d = Open(L"a.jpg");
+    g_repack = JpegRepack::ToJxl;
+    auto convert = [&](int format, bool toggle) {
+        DoOpenConvertDialog(nullptr);
+        SelectConvertFormat(format);
+        if (toggle) g_viewState.convertLosslessJpeg = !g_viewState.convertLosslessJpeg;
+        fake::dialogAnswer = d + L"\\out";
+        Key(VK_RETURN);
+        return Pump(WM_SAVE_DONE);
+    };
+    REQUIRE(convert(JXL, false));
+    CHECK(g_saveOpts.losslessJpeg);
+    REQUIRE(convert(1, false));
+    CHECK(!g_saveOpts.losslessJpeg);
+    REQUIRE(convert(JXL, true));
+    CHECK(!g_saveOpts.losslessJpeg);
+    REQUIRE(convert(JXL, false));
+    CHECK(!g_saveOpts.losslessJpeg);
+    REQUIRE(convert(JXL, true));
+    CHECK(g_saveOpts.losslessJpeg);
+    g_saveResult = false;
+    REQUIRE(convert(JXL, false));
+    CHECK(g_viewState.noticeKind == 3);
+    Key(VK_ESCAPE);
+    g_saveResult = true;
+    Key(VK_OEM_6);
+    REQUIRE(convert(JXL, false));
+    CHECK(!g_saveOpts.losslessJpeg);
+    fake::registry.clear();
+}
+TEST("dropping a photo opens it with its own folder")
+{
+    Open(L"a.jpg");
+    auto d = NewTempDir();
+    for (auto f : { L"m.jpg", L"n.jpg", L"x.txt" }) WriteText(d + L"\\" + f, std::string(1, char(f[0])));
+    OpenDropped(nullptr, { d + L"\\x.txt", d + L"\\n.jpg" });
+    REQUIRE(Pump(WM_DECODE_DONE));
+    CHECK(Shown() == 'n' && g_edit.filePath == d + L"\\n.jpg");
+    CHECK(g_viewState.imageIndex == 2 && g_viewState.imageTotal == 2);
+    Key(VK_LEFT);
+    REQUIRE(Pump(WM_DECODE_DONE));
+    CHECK(Shown() == 'm');
+    StopDirectoryWatcher();
+}
+TEST("a dropped folder opens at its first photo, anything else keeps the view")
+{
+    auto a = Open(L"b.jpg");
+    auto d = NewTempDir(), empty = NewTempDir();
+    WriteText(d + L"\\x.txt");
+    OpenDropped(nullptr, { d + L"\\x.txt", empty, d + L"\\missing.jpg" });
+    CHECK(Shown() == 'b' && !g_viewState.toastText.empty() && g_edit.filePath == a + L"\\b.jpg");
+    DoOpenConvertDialog(nullptr);
+    OpenDropped(nullptr, { a });
+    CHECK(Shown() == 'b' && g_viewState.showConvertDialog);
+    CloseConvertDialog(nullptr);
+    OpenDropped(nullptr, { a + L"\\" });
+    REQUIRE(Pump(WM_DECODE_DONE));
+    CHECK(Shown() == 'a' && g_viewState.imageTotal == 3);
+    StopDirectoryWatcher();
+}
+TEST("a photo dropped on an empty window opens")
+{
+    auto d = Open(L"a.jpg");
+    ShowNothing(nullptr);
+    delete g_navigator;
+    g_navigator = nullptr;
+    CHECK(!g_imageInfo.errorMessage.empty());
+    OpenDropped(nullptr, { d + L"\\c.jpg" });
+    REQUIRE(Pump(WM_DECODE_DONE));
+    CHECK(Shown() == 'c' && g_imageInfo.errorMessage.empty());
+    StopDirectoryWatcher();
 }
 TEST("a failed Convert drops the progress message and warns")
 {

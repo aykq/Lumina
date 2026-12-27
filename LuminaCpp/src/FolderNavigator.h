@@ -10,6 +10,9 @@ class FolderNavigator
 public:
     explicit FolderNavigator(const std::wstring& openedPath);
 
+    static bool         IsSupported(const std::wstring& path);
+    static std::wstring FirstPhotoIn(const std::wstring& dir);  // empty when there is none
+
     bool                empty()     const { return m_files.empty(); }
     int                 total()     const { return static_cast<int>(m_files.size()); }
     int                 index()     const { return m_index; }

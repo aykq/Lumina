@@ -143,6 +143,7 @@ struct SaveDoneResult
 {
     bool         success   = false;
     bool         isSaveAs  = false;
+    bool         isRepack  = false;  // lossless JPEG <-> JXL
     bool         isConvert = false;  // must never retarget g_edit or clear the dirty state
     std::wstring savedPath;    // kaydedilen yol
     std::wstring format;       // kullanılan format
@@ -1026,8 +1027,12 @@ static void RunThumbJob(HWND hwnd, const BgJob& job)
 }
 
 // Windows' HEIC decoder uses its own normal-priority threads: only spacing jobs out limits the load.
+static bool g_bgStarted = false;
+
 static void StartBackgroundWorker(HWND hwnd)
 {
+    if (g_bgStarted) return;
+    g_bgStarted = true;
     std::thread([hwnd]()
     {
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -1460,12 +1465,15 @@ static void ResetViewState()
     g_viewState.locationConsent = keepConsent;
 }
 
+static constexpr wchar_t kEmptyHint[] = L"Drop a photo here to open it";
+
 static void ShowNothing(HWND hwnd)
 {
     ++g_decodeGeneration;
     if (g_renderer) { g_renderer->ClearAnimation(); g_renderer->ClearImage(); g_renderer->SetStripSlots({}, 0); }
     ResetViewState();
     g_imageInfo   = ImageInfo{};
+    g_imageInfo.errorMessage = kEmptyHint;
     g_edit        = EditState{};
     UpdateWindowTitle(hwnd, L"");
     InvalidateRect(hwnd, nullptr, FALSE);
@@ -2465,6 +2473,7 @@ static void LoadConvertSettings()
         g_viewState.convertFormat = val;
     g_viewState.convertLossless     = s.Get(L"ConvertLossless", val) && val == 1;
     g_viewState.convertFlattenBlack = s.Get(L"ConvertBlackFill", val) && val == 1;
+    g_viewState.convertLosslessJpeg = !s.Get(L"ConvertLosslessJpeg", val) || val != 0;
     g_viewState.convertQuality      = g_convertQuality[g_viewState.convertFormat];
 }
 
@@ -2473,6 +2482,8 @@ static void SaveConvertSettings()
     const int f = g_viewState.convertFormat;
     Settings s(true);
     s.Set(L"ConvertFormat", f);
+    if (CanRepackJpeg(g_viewState))
+        s.Set(L"ConvertLosslessJpeg", g_viewState.convertLosslessJpeg);
     if (kConvertFormats[f].defaultQuality > 0)
         s.Set(ConvertQualityKey(f).c_str(), g_viewState.convertQuality);
     s.Set(L"ConvertLossless", g_viewState.convertLossless);
@@ -2505,6 +2516,7 @@ static void DoOpenConvertDialog(HWND hwnd)
 
     const bool srcIsJpeg = _wcsicmp(g_edit.format.c_str(), L"JPEG") == 0;
     g_viewState.convertFormat        = srcIsJpeg ? 1 : 0;
+    g_viewState.convertRepack        = g_edit.isDirty ? JpegRepack::None : DetectJpegRepack(g_edit.filePath);
     LoadConvertSettings();
     g_viewState.convertHasAlpha      = hasAlpha;
     g_viewState.convertDlgHoverBtn   = 0;
@@ -2603,6 +2615,7 @@ static void DoConvertConfirmed(HWND hwnd)
     opts.quality      = fi.defaultQuality > 0 ? g_viewState.convertQuality : 0;
     opts.lossless     = g_viewState.convertLossless && wcscmp(fi.format, L"WebP") == 0;
     opts.flattenBlack = g_viewState.convertFlattenBlack;
+    opts.losslessJpeg = CanRepackJpeg(g_viewState) && g_viewState.convertLosslessJpeg;
 
     const std::wstring target = ShowConvertSaveDialog(hwnd, srcPath, fi);
     if (target.empty()) return;
@@ -2615,6 +2628,7 @@ static void DoConvertConfirmed(HWND hwnd)
     g_isSaving.store(true);
     auto* r      = new SaveDoneResult();
     r->isConvert = true;
+    r->isRepack  = opts.losslessJpeg;
     r->savedPath = target;
     r->origPath  = srcPath;
     r->format    = fi.format;
@@ -4068,7 +4082,11 @@ static LRESULT LBUp_ConvertDlg(HWND hwnd, float mx, float my)
             return 0;
         }
         if (pressed == 3 || pressed == 4)      ConvertDlgAdjust(pressed);
-        else if (pressed == 5)                 g_viewState.convertLossless     = !g_viewState.convertLossless;
+        else if (pressed == 5)
+        {
+            bool& lossless = CanRepackJpeg(g_viewState) ? g_viewState.convertLosslessJpeg : g_viewState.convertLossless;
+            lossless = !lossless;
+        }
         else if (pressed == 6)                 g_viewState.convertFlattenBlack = !g_viewState.convertFlattenBlack;
         else if (pressed >= 10 && pressed < 10 + kConvertFormatCount)
         {
@@ -4712,7 +4730,7 @@ static LRESULT On_WM_SAVE_DONE(HWND hwnd, LPARAM lParam)
         else
         {
             ShowToast(hwnd, L"", false);
-            g_viewState.noticeKind = 1;
+            g_viewState.noticeKind = r->isRepack ? 3 : 1;
             g_viewState.showUnsavedWarningDialog = true;
             g_viewState.deleteDlgHoverBtn   = 0;
             g_viewState.deleteDlgPressedBtn = 0;
@@ -4939,6 +4957,49 @@ static LRESULT On_WM_DESTROY(HWND hwnd)
     return 0;
 }
 
+static void OpenDropped(HWND hwnd, const std::vector<std::wstring>& paths)
+{
+    if (IsModalOpen()) return;
+
+    std::wstring photo;
+    for (const auto& p : paths)
+    {
+        const DWORD attr = GetFileAttributesW(p.c_str());
+        if (attr == INVALID_FILE_ATTRIBUTES) continue;
+        if (attr & FILE_ATTRIBUTE_DIRECTORY)      photo = FolderNavigator::FirstPhotoIn(p);
+        else if (FolderNavigator::IsSupported(p)) photo = p;
+        if (!photo.empty()) break;
+    }
+    if (photo.empty())
+    {
+        ShowToast(hwnd, L"No photo Lumina can open", true);
+        return;
+    }
+
+    delete g_navigator;
+    g_navigator = new FolderNavigator(photo);
+    StartBackgroundWorker(hwnd);
+    NavigateTo(hwnd, photo);
+    if (!g_navigator->directory().empty())
+        StartDirectoryWatcher(hwnd, g_navigator->directory());
+}
+
+static LRESULT On_WM_DROPFILES(HWND hwnd, HDROP drop)
+{
+    std::vector<std::wstring> paths;
+    const UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+    for (UINT i = 0; i < count; ++i)
+    {
+        std::wstring p(DragQueryFileW(drop, i, nullptr, 0), L'\0');
+        if (DragQueryFileW(drop, i, p.data(), static_cast<UINT>(p.size()) + 1)) paths.push_back(std::move(p));
+    }
+    DragFinish(drop);
+    if (!IsWindowEnabled(hwnd)) return 0;  // a file dialog is open
+    SetForegroundWindow(hwnd);
+    OpenDropped(hwnd, paths);
+    return 0;
+}
+
 // --- WndProc ---
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
@@ -4948,7 +5009,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     case WM_CREATE:
         g_renderer = new Renderer(hwnd);
         ApplyTitleBarTheme(hwnd);
+        DragAcceptFiles(hwnd, TRUE);
         return 0;
+
+    case WM_DROPFILES:
+        return On_WM_DROPFILES(hwnd, reinterpret_cast<HDROP>(wParam));
 
     case WM_PAINT:
     {
@@ -5154,6 +5219,8 @@ int WINAPI WinMain(
         if (!g_navigator->directory().empty())
             StartDirectoryWatcher(hwnd, g_navigator->directory());
     }
+    else
+        g_imageInfo.errorMessage = kEmptyHint;
 
     ShowWindow(hwnd, nCmdShow);
     UpdateWindow(hwnd);

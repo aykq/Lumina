@@ -92,7 +92,11 @@ struct SaveOptions
     int  quality       = 0;      // 0 means the format's default quality, not the lowest
     bool lossless      = false;
     bool flattenBlack  = false;
+    bool losslessJpeg  = false;  // repack the source file itself (JPEG to JXL or back); the pixels are ignored
 };
+
+enum class JpegRepack { None, ToJxl, FromJxl };
+JpegRepack DetectJpegRepack(const std::wstring& path);
 
 bool SaveImage(const std::wstring& path, const std::wstring& format,
                const uint8_t* bgraPreMul, UINT width, UINT height,

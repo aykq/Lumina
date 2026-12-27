@@ -26,6 +26,8 @@ Lumina, C++23, Win32 ve Direct2D ile yazılmış yerli bir Windows fotoğraf gö
 - **Prefetch cache**: anında klasör gezintisi için ±2 fotoğraf önbelleği
 - **Filmstrip çubuğu**: altta kaydırılabilir küçük resim şeridi (**F** tuşu ile aç/kapat)
 - **Fotoğraf düzenleme**: 90° döndürme, serbest açı ufuk düzeltme, kırpma (serbest + 1:1 / 4:3 / 16:9 / …), yeniden boyutlandırma
+- **Kayıpsız JPEG ↔ JPEG XL**: JPEG dosyasını görüntüye dokunmadan daha küçük bir JXL yapar, o JXL dosyasını da birebir aynı JPEG dosyasına geri çevirir
+- **Sürükle bırak**: açmak için fotoğrafı veya klasörü pencereye bırakın, varsayılan uygulamayı değiştirmek gerekmez
 - **Format dönüştürme**: araç çubuğundaki ⇄ butonu, sağ tık menüsü veya `Ctrl+Shift+S` bir kopyayı JPEG, PNG, WebP, HEIC, BMP, TIFF, JPEG XL veya AVIF olarak, formata özel, hatırlanan kalite ayarıyla kaydeder; EXIF ve GPS bilgileri taşınır, orijinal dosya değişmez
 - **Explorer küçük resimleri**: `LuminaShell.dll`, HEIC, JXL, AVIF ve WebP için Explorer önizlemesi ekler
 - **Çoklu örnek**: Explorer'dan her çift tıklama bağımsız bir pencere açar

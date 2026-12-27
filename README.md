@@ -27,6 +27,8 @@ Lumina is a native Windows photo viewer built with C++23, Win32, and Direct2D. I
 - **Filmstrip bar**: scrollable thumbnail strip at the bottom (toggle with **F**)
 - **Photo editing**: 90° rotation, free-angle horizon correction, crop (free + fixed ratio 1:1 / 4:3 / 16:9 / …), resize
 - **Format conversion**: the ⇄ toolbar button, the right-click menu or `Ctrl+Shift+S` saves a copy as JPEG, PNG, WebP, HEIC, BMP, TIFF, JPEG XL, or AVIF with per-format quality settings that are remembered; EXIF and GPS data are carried over and the original stays untouched
+- **Lossless JPEG ↔ JPEG XL**: repacks a JPEG as a smaller JXL without touching the image, and turns that JXL back into the original file byte for byte
+- **Drag and drop**: drop a photo or a folder on the window to open it, no default app change needed
 - **Explorer thumbnails**: `LuminaShell.dll` adds thumbnail support for HEIC, JXL, AVIF, and WebP
 - **Multi-instance**: every Explorer double-click opens an independent, isolated window
 

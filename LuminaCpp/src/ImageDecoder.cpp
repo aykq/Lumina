@@ -322,6 +322,24 @@ static std::wstring ApplyIccProfile(uint8_t* pixels, UINT w, UINT h,
 
     if (!xform) return profileName;
 
+    // Most photos are tagged sRGB already; skip a transform that would change nothing
+    {
+        uint8_t in[125][4], conv[125][4];
+        for (int i = 0; i < 125; ++i)
+        {
+            in[i][0] = static_cast<uint8_t>(i % 5 * 63);
+            in[i][1] = static_cast<uint8_t>(i / 5 % 5 * 63);
+            in[i][2] = static_cast<uint8_t>(i / 25 * 63);
+            in[i][3] = 255;
+        }
+        cmsDoTransform(xform, in, conv, 125);
+        bool same = true;
+        for (int i = 0; i < 125 && same; ++i)
+            for (int c = 0; c < 3; ++c)
+                if (abs(in[i][c] - conv[i][c]) > 1) { same = false; break; }
+        if (same) { cmsDeleteTransform(xform); return profileName; }
+    }
+
     const UINT bands = static_cast<UINT>(max(1, min(min(threads, 8), static_cast<int>(h / 256))));
     auto convertBand = [&](UINT i) {
         const UINT y0 = static_cast<UINT>(static_cast<uint64_t>(h) * i / bands);
@@ -639,7 +657,50 @@ static UINT16 WicReadOrientation(IWICMetadataQueryReader* mqr)
 // ─── WIC frame metadata okuyucu ──────────────────────────────────────────────
 // EXIF, GPS ve ICC profil bilgilerini frame'den okur; piksellere dokunmaz.
 // orientation: EXIF yönelim değeri (1-8); iccDataOut: piksel dönüşümü için ham ICC baytları.
-static void WicReadFrameMeta(IWICBitmapFrameDecode* frame, DecodeOutput& out,
+static int ResolveDecodeThreads(int maxThreads)
+{
+    if (maxThreads > 0) return maxThreads;
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    return si.dwNumberOfProcessors > 0 ? static_cast<int>(si.dwNumberOfProcessors) : 1;
+}
+
+static std::vector<BYTE> WicReadIccProfile(IWICImagingFactory* wic, IWICBitmapFrameDecode* frame, std::wstring& name)
+{
+    std::vector<BYTE> icc;
+    UINT count = 0;
+    if (FAILED(frame->GetColorContexts(0, nullptr, &count)) || count == 0) return icc;
+
+    // GetColorContexts fills contexts the caller created, it does not create them
+    std::vector<IWICColorContext*> ctx((std::min)(count, 8u), nullptr);
+    bool ok = true;
+    for (auto& c : ctx) ok = ok && SUCCEEDED(wic->CreateColorContext(&c));
+    ok = ok && SUCCEEDED(frame->GetColorContexts(static_cast<UINT>(ctx.size()), ctx.data(), &count));
+    for (auto* c : ctx)
+    {
+        if (!c) continue;
+        WICColorContextType type = WICColorContextUninitialized;
+        if (ok && icc.empty() && SUCCEEDED(c->GetType(&type)))
+        {
+            UINT size = 0, exifSpace = 0;
+            if (type == WICColorContextProfile && SUCCEEDED(c->GetProfileBytes(0, nullptr, &size)) && size > 0)
+            {
+                icc.resize(size);
+                if (SUCCEEDED(c->GetProfileBytes(size, icc.data(), &size))) name = IccProfileName(icc.data(), icc.size());
+                else icc.clear();
+            }
+            else if (type == WICColorContextExifColorSpace && SUCCEEDED(c->GetExifColorSpace(&exifSpace)))
+            {
+                if (exifSpace == 1)          name = L"sRGB";
+                else if (exifSpace == 65535) name = L"Uncalibrated";
+            }
+        }
+        c->Release();
+    }
+    return icc;
+}
+
+static void WicReadFrameMeta(IWICImagingFactory* wic, IWICBitmapFrameDecode* frame, DecodeOutput& out,
                               UINT16& orientation, std::vector<BYTE>& iccDataOut)
 {
     orientation = 1;
@@ -706,42 +767,10 @@ static void WicReadFrameMeta(IWICBitmapFrameDecode* frame, DecodeOutput& out,
         mqr->Release();
     }
 
-    // ICC renk profili — ham baytları çıkar; profil adını da set et
-    {
-        IWICColorContext* colorCtx = nullptr;
-        UINT numCtx = 0;
-        if (SUCCEEDED(frame->GetColorContexts(1, &colorCtx, &numCtx)) && colorCtx && numCtx > 0)
-        {
-            WICColorContextType ctxType = WICColorContextUninitialized;
-            if (SUCCEEDED(colorCtx->GetType(&ctxType)))
-            {
-                if (ctxType == WICColorContextProfile)
-                {
-                    UINT profileSize = 0;
-                    colorCtx->GetProfileBytes(0, nullptr, &profileSize);
-                    if (profileSize > 0)
-                    {
-                        iccDataOut.resize(profileSize);
-                        colorCtx->GetProfileBytes(profileSize, iccDataOut.data(), &profileSize);
-                        out.iccProfileName = IccProfileName(iccDataOut.data(), profileSize);
-                    }
-                }
-                else if (ctxType == WICColorContextExifColorSpace)
-                {
-                    UINT exifCS = 0;
-                    if (SUCCEEDED(colorCtx->GetExifColorSpace(&exifCS)))
-                    {
-                        if (exifCS == 1)       out.iccProfileName = L"sRGB";
-                        else if (exifCS == 65535) out.iccProfileName = L"Uncalibrated";
-                    }
-                }
-            }
-            colorCtx->Release();
-        }
-    }
+    iccDataOut = WicReadIccProfile(wic, frame, out.iccProfileName);
 }
 
-static bool DecodeWithWIC(const std::wstring& path, DecodeOutput& out)
+static bool DecodeWithWIC(const std::wstring& path, DecodeOutput& out, int maxThreads)
 {
     IWICImagingFactory* wic = nullptr;
     if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr,
@@ -763,7 +792,7 @@ static bool DecodeWithWIC(const std::wstring& path, DecodeOutput& out)
     // EXIF metadata + ICC profili
     UINT16 orientation = 1;
     std::vector<BYTE> wicIccData;
-    WicReadFrameMeta(frame, out, orientation, wicIccData);
+    WicReadFrameMeta(wic, frame, out, orientation, wicIccData);
 
     // Format dönüştürücü: 32bppBGRA (düz alfa) — ICC uygulandıktan sonra manuel premultiply
     IWICFormatConverter* converter = nullptr;
@@ -821,7 +850,7 @@ static bool DecodeWithWIC(const std::wstring& path, DecodeOutput& out)
         // out.iccProfileName WicReadFrameMeta tarafından zaten set edildi.
         if (!wicIccData.empty())
             ApplyIccProfile(out.pixels.data(), out.width, out.height,
-                            wicIccData.data(), wicIccData.size());
+                            wicIccData.data(), wicIccData.size(), ResolveDecodeThreads(maxThreads));
         PremultiplyBGRA(out.pixels.data(), out.width, out.height);
     }
 
@@ -1136,14 +1165,6 @@ static bool TryDecodeHEIFWithWIC(const std::wstring& path, DecodeOutput& out)
     out.height = h;
     out.format = L"HEIC";
     return true;
-}
-
-static int ResolveDecodeThreads(int maxThreads)
-{
-    if (maxThreads > 0) return maxThreads;
-    SYSTEM_INFO si{};
-    GetSystemInfo(&si);
-    return si.dwNumberOfProcessors > 0 ? static_cast<int>(si.dwNumberOfProcessors) : 1;
 }
 
 static bool ExtractMetaHEIF(const std::wstring& path, DecodeOutput& out, std::vector<uint8_t>* iccOut = nullptr);
@@ -1636,7 +1657,7 @@ static bool ExtractMetaWIC(const std::wstring& path, DecodeOutput& out)
 
     UINT16 orientation = 1;
     std::vector<BYTE> iccData;
-    WicReadFrameMeta(frame, out, orientation, iccData);
+    WicReadFrameMeta(wic, frame, out, orientation, iccData);
 
     // 90/270 dönüşünde w ve h yer değiştirir (tam decode ile aynı sonuç)
     if (orientation == 5 || orientation == 6 || orientation == 7 || orientation == 8)
@@ -1948,7 +1969,7 @@ bool DecodeImage(const std::wstring& path, DecodeOutput& out, int maxThreads)
         ok = DecodeAVIF(path, out, maxThreads);
     else
         ok = (ext == L"GIF" && DecodeAnimatedGif(path, out))
-          || DecodeWithWIC(path, out);  // JPEG, PNG, BMP, GIF, TIFF, ICO
+          || DecodeWithWIC(path, out, maxThreads);  // JPEG, PNG, BMP, GIF, TIFF, ICO
 
     return ok;
 }
@@ -1993,6 +2014,9 @@ static bool DecodeThumbWithWIC(const std::wstring& path, UINT targetH,
             mqr->Release();
         }
     }
+
+    std::wstring profileName;
+    const std::vector<BYTE> icc = WicReadIccProfile(wic, frame, profileName);
 
     // Format dönüştürücü: 32bpp BGRA düz alfa
     IWICFormatConverter* converter = nullptr;
@@ -2048,6 +2072,7 @@ static bool DecodeThumbWithWIC(const std::wstring& path, UINT targetH,
 
     if (FAILED(hr)) { pixelsOut.clear(); return false; }
 
+    if (!icc.empty()) ApplyIccProfile(pixelsOut.data(), dstW, dstH, icc.data(), icc.size());
     PremultiplyBGRA(pixelsOut.data(), dstW, dstH);
     widthOut  = dstW;
     heightOut = dstH;
@@ -2913,6 +2938,7 @@ static bool SaveImageWIC(const std::wstring& path, const GUID& fmt,
                 pv.uiVal = 1;
                 if (isJpeg) qWr->SetMetadataByName(L"/app1/ifd/{ushort=274}", &pv);
                 if (isTiff) qWr->SetMetadataByName(L"/ifd/{ushort=274}",      &pv);
+                if (isTiff) qWr->RemoveMetadataByName(L"/ifd/{ushort=34675}");  // source color profile
                 PropVariantClear(&pv);
                 qWr->Release();
             }
@@ -3064,7 +3090,18 @@ static bool SaveImageHEIC(const std::wstring& path, const uint8_t* bgraStraight,
             if (hasAlpha) d[3] = s[3];
         }
 
+    // Windows decodes the file as BT.709 whatever the profile says; without a profile libheif writes BT.601
+    heif_color_profile_nclx* nclx = heif_nclx_color_profile_alloc();
     heif_encoding_options* opts = heif_encoding_options_alloc();
+    if (nclx)
+    {
+        heif_nclx_color_profile_set_color_primaries(nclx, heif_color_primaries_ITU_R_BT_709_5);
+        heif_nclx_color_profile_set_transfer_characteristics(nclx, heif_transfer_characteristic_IEC_61966_2_1);
+        heif_nclx_color_profile_set_matrix_coefficients(nclx, heif_matrix_coefficients_ITU_R_BT_709_5);
+        nclx->full_range_flag = 1;
+        opts->output_nclx_profile = nclx;
+        opts->macOS_compatibility_workaround_no_nclx_profile = 0;
+    }
     heif_image_handle* outHandle = nullptr;
     err = heif_context_encode_image(ctx, img, enc, opts, &outHandle);
     heif_encoding_options_free(opts);
@@ -3115,6 +3152,8 @@ static bool SaveImageHEIC(const std::wstring& path, const uint8_t* bgraStraight,
                     heif_encoder_set_lossy_quality(tEnc, 60);
                     ApplyFastHeicPreset(tEnc);
                     heif_encoding_options* tOpts   = heif_encoding_options_alloc();
+                    tOpts->output_nclx_profile = nclx;
+                    tOpts->macOS_compatibility_workaround_no_nclx_profile = nclx ? 0 : 1;
                     heif_image_handle*     tHandle = nullptr;
                     heif_context_encode_thumbnail(ctx, tImg, outHandle, tEnc, tOpts, 512, &tHandle);
                     heif_encoding_options_free(tOpts);
@@ -3126,6 +3165,7 @@ static bool SaveImageHEIC(const std::wstring& path, const uint8_t* bgraStraight,
         }
     }
 
+    if (nclx) heif_nclx_color_profile_free(nclx);
     heif_image_release(img);
     heif_encoder_release(enc);
 
@@ -3142,6 +3182,24 @@ static bool SaveImageHEIC(const std::wstring& path, const uint8_t* bgraStraight,
     if (outHandle) heif_image_handle_release(outHandle);
     heif_context_free(ctx);
     return ok;
+}
+
+static bool DrainJxlEncoder(JxlEncoder* enc, std::vector<uint8_t>& out)
+{
+    JxlEncoderCloseInput(enc);
+    out.resize(1u << 16);
+    uint8_t* next  = out.data();
+    size_t   avail = out.size();
+    JxlEncoderStatus status;
+    while ((status = JxlEncoderProcessOutput(enc, &next, &avail)) == JXL_ENC_NEED_MORE_OUTPUT)
+    {
+        const size_t used = static_cast<size_t>(next - out.data());
+        out.resize(out.size() * 2);
+        next  = out.data() + used;
+        avail = out.size() - used;
+    }
+    out.resize(static_cast<size_t>(next - out.data()));
+    return status == JXL_ENC_SUCCESS;
 }
 
 // JXL encoder: libjxl (lossy, VarDCT; EXIF goes into an "Exif" box)
@@ -3219,27 +3277,111 @@ static bool SaveImageJXL(const std::wstring& path, const uint8_t* bgraStraight,
         if (JxlEncoderAddBox(enc, "Exif", box.data(), box.size(), JXL_FALSE) != JXL_ENC_SUCCESS)
             return finish(false);
     }
-    JxlEncoderCloseInput(enc);
-
-    std::vector<uint8_t> out(1u << 16);
-    uint8_t* next  = out.data();
-    size_t   avail = out.size();
-    JxlEncoderStatus status;
-    do
-    {
-        status = JxlEncoderProcessOutput(enc, &next, &avail);
-        if (status == JXL_ENC_NEED_MORE_OUTPUT)
-        {
-            const size_t used = static_cast<size_t>(next - out.data());
-            out.resize(out.size() * 2);
-            next  = out.data() + used;
-            avail = out.size() - used;
-        }
-    } while (status == JXL_ENC_NEED_MORE_OUTPUT);
-
-    if (status != JXL_ENC_SUCCESS) return finish(false);
-    out.resize(static_cast<size_t>(next - out.data()));
+    std::vector<uint8_t> out;
+    if (!DrainJxlEncoder(enc, out)) return finish(false);
     return finish(WriteAllBytes(path, out.data(), static_cast<DWORD>(out.size())));
+}
+
+// ─── Lossless JPEG <-> JXL ───────────────────────────────────────────────────
+
+static std::vector<uint8_t> JxlFromJpeg(const std::vector<uint8_t>& jpeg)
+{
+    std::vector<uint8_t> out;
+    JxlEncoder* enc = JxlEncoderCreate(nullptr);
+    if (!enc) return out;
+    void* runner = JxlThreadParallelRunnerCreate(nullptr, JxlThreadParallelRunnerDefaultNumWorkerThreads());
+    if (runner) JxlEncoderSetParallelRunner(enc, JxlThreadParallelRunner, runner);
+
+    JxlEncoderFrameSettings* fs = JxlEncoderFrameSettingsCreate(enc, nullptr);
+    const bool ok = fs
+        && JxlEncoderStoreJPEGMetadata(enc, JXL_TRUE) == JXL_ENC_SUCCESS
+        // DecodeJXL reads plain Exif boxes only, not brotli-compressed ones
+        && JxlEncoderFrameSettingsSetOption(fs, JXL_ENC_FRAME_SETTING_JPEG_COMPRESS_BOXES, 0) == JXL_ENC_SUCCESS
+        && JxlEncoderAddJPEGFrame(fs, jpeg.data(), jpeg.size()) == JXL_ENC_SUCCESS
+        && DrainJxlEncoder(enc, out);
+    if (!ok) out.clear();
+    JxlEncoderDestroy(enc);
+    if (runner) JxlThreadParallelRunnerDestroy(runner);
+    return out;
+}
+
+static std::vector<uint8_t> JpegFromJxl(const std::vector<uint8_t>& jxl)
+{
+    constexpr size_t kMaxJpeg = size_t(1) << 30;
+    std::vector<uint8_t> out;
+    JxlDecoder* dec = JxlDecoderCreate(nullptr);
+    if (!dec) return out;
+    void* runner = JxlThreadParallelRunnerCreate(nullptr, JxlThreadParallelRunnerDefaultNumWorkerThreads());
+    if (runner) JxlDecoderSetParallelRunner(dec, JxlThreadParallelRunner, runner);
+
+    size_t used = 0;
+    bool   done = false, started = false;
+    if (JxlDecoderSubscribeEvents(dec, JXL_DEC_JPEG_RECONSTRUCTION | JXL_DEC_FULL_IMAGE) == JXL_DEC_SUCCESS
+        && JxlDecoderSetInput(dec, jxl.data(), jxl.size()) == JXL_DEC_SUCCESS)
+    {
+        JxlDecoderCloseInput(dec);
+        for (;;)
+        {
+            const JxlDecoderStatus st = JxlDecoderProcessInput(dec);
+            if (st == JXL_DEC_JPEG_RECONSTRUCTION)
+            {
+                started = true;
+                out.resize(jxl.size() + jxl.size() / 2 + 65536);
+                if (JxlDecoderSetJPEGBuffer(dec, out.data(), out.size()) != JXL_DEC_SUCCESS) break;
+            }
+            else if (st == JXL_DEC_JPEG_NEED_MORE_OUTPUT)
+            {
+                used = out.size() - JxlDecoderReleaseJPEGBuffer(dec);
+                if (out.size() >= kMaxJpeg) break;
+                out.resize(out.size() * 2);
+                if (JxlDecoderSetJPEGBuffer(dec, out.data() + used, out.size() - used) != JXL_DEC_SUCCESS) break;
+            }
+            else if (st == JXL_DEC_FULL_IMAGE && started)
+            {
+                used = out.size() - JxlDecoderReleaseJPEGBuffer(dec);
+                done = true;
+                break;
+            }
+            else break;
+        }
+    }
+    JxlDecoderDestroy(dec);
+    if (runner) JxlThreadParallelRunnerDestroy(runner);
+    out.resize(done ? used : 0);
+    return out;
+}
+
+JpegRepack DetectJpegRepack(const std::wstring& path)
+{
+    const auto b = ReadFileBytes(path);
+    const size_t n = b.size();
+    if (n > 3 && b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF) return JpegRepack::ToJxl;
+    if (n < 12 || memcmp(b.data(), "\0\0\0\x0c" "JXL \r\n\x87\n", 12) != 0) return JpegRepack::None;
+
+    for (size_t p = 0; p + 8 <= n;)
+    {
+        if (memcmp(&b[p + 4], "jbrd", 4) == 0) return JpegRepack::FromJxl;
+        uint64_t sz = ReadBE32(&b[p]);
+        if (sz == 1 && p + 16 <= n) sz = (uint64_t(ReadBE32(&b[p + 8])) << 32) | ReadBE32(&b[p + 12]);
+        if (sz < 8 || sz > n - p) break;
+        p += static_cast<size_t>(sz);
+    }
+    return JpegRepack::None;
+}
+
+static bool RepackJpeg(const std::wstring& path, const std::wstring& format, const std::wstring& sourcePath)
+{
+    const auto src = ReadFileBytes(sourcePath);
+    if (src.empty()) return false;
+    std::vector<uint8_t> out;
+    if (format == L"JXL")
+    {
+        out = JxlFromJpeg(src);
+        if (out.empty() || JpegFromJxl(out) != src) return false;
+    }
+    else if (format == L"JPEG")
+        out = JpegFromJxl(src);
+    return !out.empty() && WriteAllBytes(path, out.data(), static_cast<DWORD>(out.size()));
 }
 
 // AVIF encoder: libavif + libaom (EXIF passed in as raw TIFF data)
@@ -3301,6 +3443,25 @@ static bool SaveImageAVIF(const std::wstring& path, const uint8_t* bgraStraight,
 
 // ─── Ana kayıt dispatcher ──────────────────────────────────────────────────────
 
+// Pixels are sRGB by now, but WIC copies the source's profile along with its metadata
+static bool JpegStripIcc(std::vector<uint8_t>& b)
+{
+    bool changed = false;
+    size_t p = 2;
+    while (p + 4 <= b.size() && b[p] == 0xFF && b[p + 1] != 0xDA)
+    {
+        const size_t len = 2 + ((size_t(b[p + 2]) << 8) | b[p + 3]);
+        if (len < 4 || p + len > b.size()) break;
+        if (b[p + 1] == 0xE2 && len >= 16 && memcmp(&b[p + 4], "ICC_PROFILE", 12) == 0)
+        {
+            b.erase(b.begin() + p, b.begin() + p + len);
+            changed = true;
+        }
+        else p += len;
+    }
+    return changed;
+}
+
 static bool EncodeToFile(const std::wstring& path, const std::wstring& format,
                          const uint8_t* bgraPreMul, UINT width, UINT height,
                          const std::wstring& sourcePath, const SaveOptions& opts)
@@ -3344,15 +3505,15 @@ static bool EncodeToFile(const std::wstring& path, const std::wstring& format,
             CloseHandle(hs);
         }
         if (!SaveImageWIC(path, GUID_ContainerFormatJpeg, px, width, height, srcTiff ? L"" : sourcePath, opts.quality)) return false;
-        if (!exif.empty())
+        auto bytes = ReadFileBytes(path);
+        if (bytes.empty()) return false;
+        bool changed = JpegStripIcc(bytes);
+        if (!exif.empty() && !JpegHasExif(bytes))
         {
-            auto bytes = ReadFileBytes(path);
-            if (!bytes.empty() && !JpegHasExif(bytes))
-            {
-                JpegInsertExif(bytes, exif);
-                RewriteFileBytes(path, bytes);
-            }
+            JpegInsertExif(bytes, exif);
+            changed = true;
         }
+        if (changed) return RewriteFileBytes(path, bytes);
         return true;
     }
     if (format == L"PNG")
@@ -3448,7 +3609,9 @@ bool SaveImage(const std::wstring& path, const std::wstring& format,
     if (_wcsicmp(path.c_str(), sourcePath.c_str()) == 0 && !CanOverwriteImage(path, format)) return false;
 
     const std::wstring tmp = path + L".lumtmp";
-    if (EncodeToFile(tmp, format, bgraPreMul, width, height, sourcePath, opts) && ReplaceWithTemp(tmp, path))
+    const bool written = opts.losslessJpeg ? RepackJpeg(tmp, format, sourcePath)
+                                           : EncodeToFile(tmp, format, bgraPreMul, width, height, sourcePath, opts);
+    if (written && ReplaceWithTemp(tmp, path))
         return true;
     DeleteFileW(tmp.c_str());
     return false;

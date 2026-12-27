@@ -11,8 +11,9 @@
 #include <libheif/heif.h>
 #include <avif/avif.h>
 
-static std::wstring ApplyIccProfile(uint8_t*, UINT, UINT, const uint8_t*, size_t) { return {}; }
-static std::wstring IccProfileName(const uint8_t*, size_t) { return {}; }
+static size_t g_iccBytes = 0;
+static std::wstring ApplyIccProfile(uint8_t*, UINT, UINT, const uint8_t*, size_t n, int = 1) { g_iccBytes = n; return {}; }
+static std::wstring IccProfileName(const uint8_t*, size_t) { return L"profile"; }
 static void ParseRawExif(const uint8_t*, size_t, DecodeOutput&) {}
 static std::vector<uint8_t> BrotliInflate(const uint8_t*, size_t) { return {}; }
 static bool DecodeWebP(const std::wstring&, DecodeOutput&) { return false; }
@@ -22,6 +23,7 @@ static bool DecodeAVIF(const std::wstring&, DecodeOutput&, int) { return false; 
 static bool SaveImageWebP(const std::wstring&, const uint8_t*, UINT, UINT, const std::vector<uint8_t>&, int, bool) { return false; }
 static bool SaveImageHEIC(const std::wstring&, const uint8_t*, UINT, UINT, const std::vector<uint8_t>&, int) { return false; }
 static bool SaveImageJXL(const std::wstring&, const uint8_t*, UINT, UINT, const std::vector<uint8_t>&, int) { return false; }
+static bool RepackJpeg(const std::wstring&, const std::wstring&, const std::wstring&) { return false; }
 static bool SaveImageAVIF(const std::wstring&, const uint8_t*, UINT, UINT, const std::vector<uint8_t>&, int) { return false; }
 
 #include "decoder_extract.inc"
@@ -118,6 +120,29 @@ static void CheckOrientations(std::initializer_list<int> list)
 }
 TEST("EXIF orientations 1-4, 6 and 8 come out upright") { CheckOrientations({ 1, 2, 3, 4, 6, 8 }); }
 TEST("EXIF orientations 5 and 7 come out upright") { CheckOrientations({ 5, 7 }); }
+TEST("a JPEG's embedded color profile is read and applied")
+{
+    auto d = NewTempDir();
+    std::vector<uint8_t> icc(200, 0);
+    icc[3] = 200; icc[8] = 2; memcpy(&icc[12], "mntrRGB XYZ ", 12); memcpy(&icc[36], "acsp", 4);
+    const std::string body(icc.begin(), icc.end());
+    WriteImage(d + L"\\p.jpg", GUID_ContainerFormatJpeg, 2, 1, { { 10, 20 } });
+    std::string plain = ReadAll(d + L"\\p.jpg");
+    std::string app2 = std::string("ICC_PROFILE\0\x01\x01", 14) + body;
+    const size_t len = app2.size() + 2;
+    WriteText(d + L"\\q.jpg", plain.substr(0, 2) + "\xFF\xE2" + char(len >> 8) + char(len & 255) + app2 + plain.substr(2));
+    DecodeOutput a, b;
+    g_iccBytes = 0;
+    CHECK(DecodeImage(d + L"\\p.jpg", a, 1));
+    CHECK(g_iccBytes == 0 && a.iccProfileName.empty());
+    CHECK(DecodeImage(d + L"\\q.jpg", b, 1));
+    CHECK(g_iccBytes == 200 && b.iccProfileName == L"profile");
+    CHECK(SaveImage(d + L"\\q.jpg", L"JPEG", b.pixels.data(), b.width, b.height, d + L"\\q.jpg", SaveOptions{}));
+    CHECK(ReadAll(d + L"\\q.jpg").find("ICC_PROFILE") == std::string::npos);
+    DecodeOutput c;
+    g_iccBytes = 0;
+    CHECK(DecodeImage(d + L"\\q.jpg", c, 1) && g_iccBytes == 0);
+}
 TEST("empty, missing, truncated and mislabelled files fail cleanly")
 {
     auto d = NewTempDir();

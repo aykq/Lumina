@@ -5,6 +5,7 @@
 #include <wincodecsdk.h>   // IWICMetadataBlockReader/Writer, IWICMetadataQueryWriter
 #include <cwchar>
 #include <cstring>  // memcpy
+#include <thread>
 #include <cmath>    // std::pow, std::floor, std::tan, std::cos, std::log
 
 // vcpkg bundled decoders
@@ -290,7 +291,7 @@ static std::wstring WicQueryGPSAltitude(IWICMetadataQueryReader* r,
 // Piksel tamponu BGRA düz alfa (premultiply öncesi) olmalıdır.
 // Profil adını (Description) döner; dönüşüm uygulanamadıysa sadece adı döner.
 static std::wstring ApplyIccProfile(uint8_t* pixels, UINT w, UINT h,
-                                     const uint8_t* iccData, size_t iccSize)
+                                     const uint8_t* iccData, size_t iccSize, int threads = 1)
 {
     if (!iccData || iccSize == 0 || !pixels) return {};
 
@@ -320,7 +321,18 @@ static std::wstring ApplyIccProfile(uint8_t* pixels, UINT w, UINT h,
 
     if (!xform) return profileName;
 
-    cmsDoTransform(xform, pixels, pixels, static_cast<cmsUInt32Number>(w) * h);
+    const UINT bands = static_cast<UINT>(max(1, min(min(threads, 8), static_cast<int>(h / 256))));
+    auto convertBand = [&](UINT i) {
+        const UINT y0 = static_cast<UINT>(static_cast<uint64_t>(h) * i / bands);
+        const UINT y1 = static_cast<UINT>(static_cast<uint64_t>(h) * (i + 1) / bands);
+        uint8_t* p = pixels + static_cast<size_t>(y0) * w * 4;
+        cmsDoTransform(xform, p, p, static_cast<cmsUInt32Number>(w) * (y1 - y0));
+    };
+    {
+        std::vector<std::jthread> workers;
+        for (UINT i = 1; i < bands; ++i) workers.emplace_back(convertBand, i);
+        convertBand(0);
+    }
     cmsDeleteTransform(xform);
 
     return profileName;
@@ -1094,12 +1106,11 @@ static bool TryDecodeHEIFWithWIC(const std::wstring& path, DecodeOutput& out)
     hr = pDecoder->GetFrame(0, &pFrame);
     if (FAILED(hr)) { pDecoder->Release(); pFactory->Release(); return false; }
 
-    // GUID_WICPixelFormat32bppPBGRA: premultiplied BGRA — mevcut libheif
-    // çıktısıyla aynı format. WIC HEIF codec, HEIF container'daki döndürme/
-    // çevirme dönüşümlerini otomatik olarak uygular.
+    // WIC HEIF codec, HEIF container'daki döndürme/çevirme dönüşümlerini
+    // otomatik olarak uygular; renk profilini uygulamaz (DecodeHEIF yapar).
     IWICFormatConverter* pConvert = nullptr;
     pFactory->CreateFormatConverter(&pConvert);
-    hr = pConvert->Initialize(pFrame, GUID_WICPixelFormat32bppPBGRA,
+    hr = pConvert->Initialize(pFrame, GUID_WICPixelFormat32bppBGRA,
         WICBitmapDitherTypeNone, nullptr, 0.0f, WICBitmapPaletteTypeCustom);
     pFrame->Release();
     if (FAILED(hr))
@@ -1135,6 +1146,8 @@ static int ResolveDecodeThreads(int maxThreads)
     return si.dwNumberOfProcessors > 0 ? static_cast<int>(si.dwNumberOfProcessors) : 1;
 }
 
+static bool ExtractMetaHEIF(const std::wstring& path, DecodeOutput& out, std::vector<uint8_t>* iccOut = nullptr);
+
 static bool DecodeHEIF(const std::wstring& path, DecodeOutput& out, int maxThreads)
 {
     // WIC-first: donanım hızlandırmalı decode — başarısızsa libheif'e düş
@@ -1143,7 +1156,8 @@ static bool DecodeHEIF(const std::wstring& path, DecodeOutput& out, int maxThrea
         // Pikseller WIC'ten geldi; EXIF/GPS alanlarını hızlı metadata
         // extract ile doldur (~10-20ms, piksel decode yok)
         DecodeOutput metaOnly;
-        if (ExtractImageMeta(path, metaOnly))
+        std::vector<uint8_t> icc;
+        if (ExtractMetaHEIF(path, metaOnly, &icc))
         {
             out.dateTaken    = metaOnly.dateTaken;
             out.cameraMake   = metaOnly.cameraMake;
@@ -1159,6 +1173,10 @@ static bool DecodeHEIF(const std::wstring& path, DecodeOutput& out, int maxThrea
             out.gpsLonDecimal  = metaOnly.gpsLonDecimal;
             out.iccProfileName = metaOnly.iccProfileName;
         }
+        if (!icc.empty())
+            ApplyIccProfile(out.pixels.data(), out.width, out.height, icc.data(), icc.size(),
+                            ResolveDecodeThreads(maxThreads));
+        PremultiplyBGRA(out.pixels.data(), out.width, out.height);
         return true;
     }
 
@@ -1264,7 +1282,7 @@ static bool DecodeHEIF(const std::wstring& path, DecodeOutput& out, int maxThrea
         SwapRB(out.pixels.data(), out.width, out.height);
         out.iccProfileName = ApplyIccProfile(
             out.pixels.data(), out.width, out.height,
-            heifIccData.data(), heifIccData.size());
+            heifIccData.data(), heifIccData.size(), ResolveDecodeThreads(maxThreads));
         PremultiplyBGRA(out.pixels.data(), out.width, out.height);
     }
     else
@@ -1631,7 +1649,7 @@ static bool ExtractMetaWebP(const std::wstring& path, DecodeOutput& out)
     return out.width > 0;
 }
 
-static bool ExtractMetaHEIF(const std::wstring& path, DecodeOutput& out)
+static bool ExtractMetaHEIF(const std::wstring& path, DecodeOutput& out, std::vector<uint8_t>* iccOut)
 {
     auto data = ReadFileBytes(path);
     if (data.empty()) return false;
@@ -1659,6 +1677,7 @@ static bool ExtractMetaHEIF(const std::wstring& path, DecodeOutput& out)
             std::vector<uint8_t> icc(sz);
             heif_image_handle_get_raw_color_profile(handle, icc.data());
             out.iccProfileName = IccProfileName(icc.data(), sz);
+            if (iccOut) *iccOut = std::move(icc);
         }
     }
 
@@ -1704,6 +1723,11 @@ bool ExtractHEICEmbeddedPreview(const std::wstring& path,
     err = heif_context_get_primary_image_handle(ctx, &handle);
     if (err.code != heif_error_Ok) { heif_context_free(ctx); return false; }
 
+    // The thumbnail item often carries no profile of its own, so use the main image's
+    std::vector<uint8_t> icc(heif_image_handle_get_raw_color_profile_size(handle));
+    if (!icc.empty() && heif_image_handle_get_raw_color_profile(handle, icc.data()).code != heif_error_Ok)
+        icc.clear();
+
     int nThumbs = heif_image_handle_get_number_of_thumbnails(handle);
     if (nThumbs <= 0)
     {
@@ -1744,8 +1768,10 @@ bool ExtractHEICEmbeddedPreview(const std::wstring& path,
     heif_image_release(img);
     heif_context_free(ctx);
 
-    // RGBA → BGRA + premultiply (tek geçiş)
-    SwapRBAndPremultiply(pixelsOut.data(), widthOut, heightOut);
+    SwapRB(pixelsOut.data(), widthOut, heightOut);
+    if (!icc.empty())
+        ApplyIccProfile(pixelsOut.data(), widthOut, heightOut, icc.data(), icc.size());
+    PremultiplyBGRA(pixelsOut.data(), widthOut, heightOut);
     return true;
 }
 

@@ -87,6 +87,7 @@
     <ClCompile Include="src\main.cpp" />
     <ClCompile Include="src\Renderer.cpp" />
     <ClCompile Include="src\ImageDecoder.cpp" />
+    <ClCompile Include="src\GpuHevc.cpp" />
     <ClCompile Include="src\GeoServices.cpp" />
     <ClCompile Include="src\FolderNavigator.cpp" />
   </ItemGroup>
@@ -94,6 +95,7 @@
   <ItemGroup>
     <ClInclude Include="src\Renderer.h" />
     <ClInclude Include="src\ImageDecoder.h" />
+    <ClInclude Include="src\GpuHevc.h" />
     <ClInclude Include="src\GeoServices.h" />
     <ClInclude Include="src\FolderNavigator.h" />
   </ItemGroup>

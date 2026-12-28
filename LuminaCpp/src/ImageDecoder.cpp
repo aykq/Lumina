@@ -1,4 +1,5 @@
 #include "ImageDecoder.h"
+#include "GpuHevc.h"
 
 #include <algorithm>
 #include <wincodec.h>
@@ -1235,7 +1236,8 @@ static bool DecodeHEIFWithWIC(const std::wstring& path, DecodeOutput& out, int m
     return true;
 }
 
-static bool DecodeHEIFWithLibheif(const std::wstring& path, DecodeOutput& out, int maxThreads)
+static bool DecodeHEIFWithLibheif(const std::wstring& path, DecodeOutput& out, int maxThreads,
+                                  const char* decoderId = nullptr)
 {
     auto data = ReadFileBytes(path);
     if (data.empty()) return false;
@@ -1302,8 +1304,10 @@ static bool DecodeHEIFWithLibheif(const std::wstring& path, DecodeOutput& out, i
 
     heif_image* img = nullptr;
     // libheif transformasyonları (EXIF yönelimi dahil) otomatik uygular
-    err = heif_decode_image(handle, &img,
-                            heif_colorspace_RGB, heif_chroma_interleaved_RGBA, nullptr);
+    heif_decoding_options* opts = heif_decoding_options_alloc();
+    opts->decoder_id = decoderId;
+    err = heif_decode_image(handle, &img, heif_colorspace_RGB, heif_chroma_interleaved_RGBA, opts);
+    heif_decoding_options_free(opts);
     if (err.code != heif_error_Ok)
     {
         heif_image_handle_release(handle);
@@ -1350,8 +1354,96 @@ static bool DecodeHEIFWithLibheif(const std::wstring& path, DecodeOutput& out, i
     return true;
 }
 
+// Averages a few samples per output pixel straight from the YCbCr planes: a filmstrip picture needs
+// about 1 in 2000 of the photo's pixels, so converting all of them to RGB first is wasted work.
+static bool DecodeHeifThumb(const std::wstring& path, UINT targetH, const char* decoderId,
+                            std::vector<uint8_t>& pixels, UINT& width, UINT& height)
+{
+    const auto data = ReadFileBytes(path);
+    if (data.empty()) return false;
+    heif_context* ctx = heif_context_alloc();
+    heif_context_set_max_decoding_threads(ctx, 0);
+    heif_image_handle* handle = nullptr;
+    heif_image*        img    = nullptr;
+    std::vector<uint8_t> icc;
+    if (heif_context_read_from_memory_without_copy(ctx, data.data(), data.size(), nullptr).code == heif_error_Ok
+        && heif_context_get_primary_image_handle(ctx, &handle).code == heif_error_Ok)
+    {
+        icc.resize(heif_image_handle_get_raw_color_profile_size(handle));
+        if (!icc.empty() && heif_image_handle_get_raw_color_profile(handle, icc.data()).code != heif_error_Ok) icc.clear();
+        heif_decoding_options* opts = heif_decoding_options_alloc();
+        opts->decoder_id = decoderId;
+        opts->output_image_nclx_profile_passthrough = 1;
+        if (heif_decode_image(handle, &img, heif_colorspace_undefined, heif_chroma_undefined, opts).code != heif_error_Ok)
+            img = nullptr;
+        heif_decoding_options_free(opts);
+        heif_image_handle_release(handle);
+    }
+    heif_context_free(ctx);
+    if (!img) return false;
+
+    size_t sy = 0, sb = 0, sr = 0, sa = 0;
+    const uint8_t* y  = heif_image_get_plane_readonly2(img, heif_channel_Y,     &sy);
+    const uint8_t* cb = heif_image_get_plane_readonly2(img, heif_channel_Cb,    &sb);
+    const uint8_t* cr = heif_image_get_plane_readonly2(img, heif_channel_Cr,    &sr);
+    const uint8_t* al = heif_image_get_plane_readonly2(img, heif_channel_Alpha, &sa);
+    const int w = heif_image_get_width(img, heif_channel_Y), h = heif_image_get_height(img, heif_channel_Y);
+    const bool plain = y && cb && cr && w > 1 && h > 1 && heif_image_get_chroma_format(img) == heif_chroma_420
+        && heif_image_get_bits_per_pixel_range(img, heif_channel_Y) == 8
+        && (!al || (heif_image_get_bits_per_pixel_range(img, heif_channel_Alpha) == 8
+                    && heif_image_get_width(img, heif_channel_Alpha) == w && heif_image_get_height(img, heif_channel_Alpha) == h));
+    if (!plain) { heif_image_release(img); return false; }
+
+    double kr = 0.299, kbl = 0.114;
+    bool   full = true;
+    heif_color_profile_nclx* nclx = nullptr;
+    if (heif_image_get_nclx_color_profile(img, &nclx).code == heif_error_Ok && nclx)
+    {
+        full = nclx->full_range_flag;
+        if (nclx->matrix_coefficients == heif_matrix_coefficients_ITU_R_BT_709_5) { kr = 0.2126; kbl = 0.0722; }
+        if (nclx->matrix_coefficients == heif_matrix_coefficients_ITU_R_BT_2020_2_non_constant_luminance) { kr = 0.2627; kbl = 0.0593; }
+        heif_nclx_color_profile_free(nclx);
+    }
+    const float ys = full ? 1.0f : 255.0f / 219.0f, cs = full ? 1.0f : 255.0f / 224.0f, y0 = full ? 0.0f : 16.0f;
+    const float rv = float(2 - 2 * kr) * cs, bu = float(2 - 2 * kbl) * cs;
+    const float gu = float((2 - 2 * kbl) * kbl / (1 - kr - kbl)) * cs, gv = float((2 - 2 * kr) * kr / (1 - kr - kbl)) * cs;
+
+    height = (std::min)(targetH, UINT(h));
+    width  = (std::max)(1u, UINT(uint64_t(w) * height / h));
+    pixels.resize(size_t(width) * height * 4);
+    constexpr int kGrid = 6;
+    for (UINT ty = 0; ty < height; ++ty)
+        for (UINT tx = 0; tx < width; ++tx)
+        {
+            int Y = 0, U = 0, V = 0, A = 0;
+            for (int j = 0; j < kGrid; ++j)
+                for (int i = 0; i < kGrid; ++i)
+                {
+                    const size_t px = size_t((uint64_t(tx) * kGrid * 2 + 2 * i + 1) * w / (uint64_t(width)  * kGrid * 2));
+                    const size_t py = size_t((uint64_t(ty) * kGrid * 2 + 2 * j + 1) * h / (uint64_t(height) * kGrid * 2));
+                    Y += y[py * sy + px];
+                    U += cb[py / 2 * sb + px / 2];
+                    V += cr[py / 2 * sr + px / 2];
+                    A += al ? al[py * sa + px] : 255;
+                }
+            constexpr float n = float(kGrid * kGrid);
+            const float Yf = (Y / n - y0) * ys, Uf = U / n - 128.0f, Vf = V / n - 128.0f;
+            auto clip = [](float v) { return uint8_t((std::max)(0.0f, (std::min)(255.0f, v + 0.5f))); };
+            uint8_t* d = &pixels[(size_t(ty) * width + tx) * 4];
+            d[0] = clip(Yf + bu * Uf);
+            d[1] = clip(Yf - gu * Uf - gv * Vf);
+            d[2] = clip(Yf + rv * Vf);
+            d[3] = clip(A / n);
+        }
+    heif_image_release(img);
+    if (!icc.empty()) ApplyIccProfile(pixels.data(), width, height, icc.data(), icc.size());
+    PremultiplyBGRA(pixels.data(), width, height);
+    return true;
+}
+
 static bool DecodeHEIF(const std::wstring& path, DecodeOutput& out, int maxThreads)
 {
+    if (GpuHevc::Ready() && DecodeHEIFWithLibheif(path, out, maxThreads, GpuHevc::kDecoderId)) return true;
     const bool libheifFirst = PreferLibheif(path);
     if (libheifFirst && DecodeHEIFWithLibheif(path, out, maxThreads)) return true;
     if (DecodeHEIFWithWIC(path, out, maxThreads)) return true;
@@ -2157,9 +2249,9 @@ bool DecodeImageForThumbnail(const std::wstring& path, UINT targetH,
                 }
                 if (!allowFullHeicDecode) return false;
                 // The Windows decoder would ignore the caller's low priority
-                DecodeOutput full;
-                if (maxThreads == 1 && DecodeHEIFWithLibheif(path, full, 1))
-                    return ScaleToThumbnail(full.pixels, full.width, full.height, targetH, pixelsOut, widthOut, heightOut);
+                if ((GpuHevc::Ready() && DecodeHeifThumb(path, targetH, GpuHevc::kDecoderId, pixelsOut, widthOut, heightOut))
+                    || (maxThreads == 1 && DecodeHeifThumb(path, targetH, nullptr, pixelsOut, widthOut, heightOut)))
+                    return true;
             }
         }
     }

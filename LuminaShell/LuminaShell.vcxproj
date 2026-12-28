@@ -98,6 +98,7 @@ exit 0</Command>
     <None Include="src\LuminaShell.def" />
     <!-- ImageDecoder.cpp ana projeden paylaşılır (kod kopyalanmaz) -->
     <ClCompile Include="..\LuminaCpp\src\ImageDecoder.cpp" />
+    <ClCompile Include="..\LuminaCpp\src\GpuHevc.cpp" />
   </ItemGroup>
   <!-- Header dosyalar -->
   <ItemGroup>

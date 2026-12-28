@@ -31,6 +31,7 @@
 #include "FolderNavigator.h"
 #include "ImageDecoder.h"
 #include "GeoServices.h"
+#include "GpuHevc.h"
 
 // --- Sabitler ---
 
@@ -970,7 +971,8 @@ static void TriggerPrefetch()
             g_bg.jobs.push_front({ BgKind::Full, *it });
         const auto now = std::chrono::steady_clock::now();
         g_bg.thumbsFirst = !browsing;
-        g_bg.heavyAfter = g_bg.thumbsAfter = browsing ? now : now + kHeavyOpenDelay;
+        g_bg.heavyAfter  = browsing ? now : now + kHeavyOpenDelay;
+        g_bg.thumbsAfter = GpuHevc::Ready() ? now : g_bg.heavyAfter;
     }
     g_bg.cv.notify_all();
 }
@@ -5657,6 +5659,7 @@ int WINAPI WinMain(
     exePath.resize(exeLength);
     g_portableData = PortableDataDirectory(exePath);
     LoadSettings();
+    GpuHevc::Enable();
     LoadLocationCache();
     StartLocationPrefetchThread();
 

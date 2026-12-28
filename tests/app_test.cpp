@@ -167,6 +167,8 @@ bool DecodeImage(const std::wstring& path, DecodeOutput& out, int)
     return true;
 }
 bool ExtractImageMeta(const std::wstring&, DecodeOutput&) { return false; }
+void GpuHevc::Enable() {}
+bool GpuHevc::Ready() { return false; }
 bool ExtractHEICEmbeddedPreview(const std::wstring&, std::vector<uint8_t>&, UINT&, UINT&) { return false; }
 bool DecodeImageForThumbnail(const std::wstring&, UINT, std::vector<uint8_t>&, UINT&, UINT&, int, bool) { return false; }
 bool ScaleToThumbnail(const std::vector<uint8_t>&, UINT, UINT, UINT, std::vector<uint8_t>&, UINT&, UINT&) { return false; }

@@ -1,5 +1,7 @@
 #include "ImageDecoder.h"
 #include "GpuHevc.h"
+#include <mutex>
+#include <atomic>
 
 #include <algorithm>
 #include <wincodec.h>
@@ -1649,6 +1651,155 @@ static bool DecodeJXL(const std::wstring& path, DecodeOutput& out, int maxThread
 // ─── AVIF decoder (libavif) ───────────────────────────────────────────────────
 
 // Yardımcı: avifImage BGRA dönüşümü + DecodeOutput veya AnimFrame'e yaz
+// libjxl's own runner starts normal-priority threads; these keep the priority of the background worker calling it
+static JxlParallelRetCode RunLikeCaller(void*, void* jxl, JxlParallelRunInit init, JxlParallelRunFunction func,
+                                        uint32_t start, uint32_t end)
+{
+    const uint32_t threads = (std::min)({ 4u, (std::max)(1u, std::thread::hardware_concurrency() / 2), (std::max)(1u, end - start) });
+    if (const JxlParallelRetCode rc = init(jxl, threads)) return rc;
+    std::atomic<uint32_t> next{start};
+    auto work = [&](size_t id) { for (uint32_t i; (i = next++) < end;) func(jxl, i, id); };
+    const int priority = GetThreadPriority(GetCurrentThread());
+    std::vector<std::thread> helpers;
+    for (uint32_t id = 1; id < threads; ++id)
+        helpers.emplace_back([&, id]
+        {
+            SetThreadPriority(GetCurrentThread(), priority);
+            work(id);
+        });
+    work(0);
+    for (auto& h : helpers) h.join();
+    return 0;
+}
+
+// Most JXL files start with the picture at 1/8 size; decoding stops there.
+// Losslessly stored pixels have no such stage and are read to the end.
+static bool DecodeJxlThumb(const std::wstring& path, UINT targetH,
+                           std::vector<uint8_t>& pixels, UINT& width, UINT& height)
+{
+    const auto data = ReadFileBytes(path);
+    if (data.size() < 12) return false;
+    if (memcmp(data.data(), "\xFF\x0A", 2) != 0 && memcmp(data.data(), "\0\0\0\x0cJXL \r\n\x87\n", 12) != 0) return false;
+
+    struct Sums
+    {
+        UINT srcW = 0, srcH = 0, w = 0, h = 0, step = 1;
+        std::vector<uint32_t> sum;    // R, G, B, A, count
+        std::mutex mutex;
+
+    } s;
+
+    JxlDecoder* dec = JxlDecoderCreate(nullptr);
+    if (!dec) return false;
+    const JxlPixelFormat fmt = { 4, JXL_TYPE_UINT8, JXL_LITTLE_ENDIAN, 0 };
+    std::vector<uint8_t> icc;
+    bool done = false;
+    if (JxlDecoderSubscribeEvents(dec, JXL_DEC_BASIC_INFO | JXL_DEC_COLOR_ENCODING | JXL_DEC_FRAME_PROGRESSION
+                                       | JXL_DEC_FULL_IMAGE) == JXL_DEC_SUCCESS
+        && JxlDecoderSetProgressiveDetail(dec, kDC) == JXL_DEC_SUCCESS
+        && JxlDecoderSetParallelRunner(dec, RunLikeCaller, nullptr) == JXL_DEC_SUCCESS)
+    {
+        // Given the whole file at once the decoder would not stop at the small picture
+        const size_t step = data.size() / 32 + 4096;
+        size_t pos = 0, given = 0;
+        while (!done)
+        {
+            const JxlDecoderStatus st = JxlDecoderProcessInput(dec);
+            if (st == JXL_DEC_BASIC_INFO)
+            {
+                JxlBasicInfo info{};
+                if (JxlDecoderGetBasicInfo(dec, &info) != JXL_DEC_SUCCESS || !info.xsize || !info.ysize) break;
+                s.srcW = info.xsize; s.srcH = info.ysize;
+                s.h = (std::min)(targetH, s.srcH);
+                s.w = (std::max)(1u, UINT(uint64_t(s.srcW) * s.h / s.srcH));
+                if (s.w > 65536) break;
+                s.step = (std::max)(1u, (std::min)(3u, (std::min)(s.srcH / s.h, s.srcW / s.w)));
+                s.sum.assign(size_t(s.w) * s.h * 5, 0);
+            }
+            else if (st == JXL_DEC_COLOR_ENCODING)
+            {
+                size_t n = 0;
+                if (JxlDecoderGetICCProfileSize(dec, JXL_COLOR_PROFILE_TARGET_DATA, &n) != JXL_DEC_SUCCESS) continue;
+                icc.resize(n);
+                if (n && JxlDecoderGetColorAsICCProfile(dec, JXL_COLOR_PROFILE_TARGET_DATA, icc.data(), n) != JXL_DEC_SUCCESS)
+                    icc.clear();
+            }
+            else if (st == JXL_DEC_NEED_IMAGE_OUT_BUFFER)
+            {
+                auto take = [](void* opaque, size_t x, size_t y, size_t n, const void* px)
+                {
+                    auto& s = *static_cast<Sums*>(opaque);
+                    if (y >= s.srcH || y % s.step) return;
+                    const auto* p = static_cast<const uint8_t*>(px);
+                    std::lock_guard<std::mutex> lk(s.mutex);
+                    uint32_t* row = &s.sum[size_t(uint64_t(y) * s.h / s.srcH) * s.w * 5];
+                    for (size_t i = 0; i < n && x + i < s.srcW; i += s.step)
+                    {
+                        uint32_t* d = row + size_t(uint64_t(x + i) * s.w / s.srcW) * 5;
+                        for (int c = 0; c < 4; ++c) d[c] += p[i * 4 + c];
+                        ++d[4];
+                    }
+                };
+                if (JxlDecoderSetImageOutCallback(dec, &fmt, take, &s) != JXL_DEC_SUCCESS) break;
+            }
+            else if (st == JXL_DEC_NEED_MORE_INPUT)
+            {
+                pos = given - JxlDecoderReleaseInput(dec);
+                if (given == data.size()) break;
+                given = (std::min)(data.size(), given + step);
+                if (JxlDecoderSetInput(dec, &data[pos], given - pos) != JXL_DEC_SUCCESS) break;
+                if (given == data.size()) JxlDecoderCloseInput(dec);
+            }
+            else if (st == JXL_DEC_FRAME_PROGRESSION)
+            {
+                // Explorer asks for sizes above 1/8, where this stage would only be blurry
+                if (s.srcH / (std::max)(size_t(1), JxlDecoderGetIntendedDownsamplingRatio(dec)) < s.h) continue;
+                done = JxlDecoderFlushImage(dec) == JXL_DEC_SUCCESS;
+                if (!done) std::fill(s.sum.begin(), s.sum.end(), 0u);
+            }
+            else if (st == JXL_DEC_FULL_IMAGE) done = true;
+            else break;
+        }
+    }
+    JxlDecoderDestroy(dec);
+    if (!done) return false;
+
+    width = s.w; height = s.h;
+    pixels.resize(size_t(width) * height * 4);
+    for (size_t i = 0; i < size_t(width) * height; ++i)
+    {
+        const uint32_t* v = &s.sum[i * 5];
+        if (!v[4]) return false;
+        const int to[] = { 2, 1, 0, 3 };
+        for (int c = 0; c < 4; ++c) pixels[i * 4 + to[c]] = uint8_t((v[c] + v[4] / 2) / v[4]);
+    }
+    if (!icc.empty()) ApplyIccProfile(pixels.data(), width, height, icc.data(), icc.size());
+    PremultiplyBGRA(pixels.data(), width, height);
+    return true;
+}
+
+// libavif reports the file's rotation and mirroring but leaves applying them to the caller
+static void ApplyAvifTransforms(const avifImage* img, std::vector<uint8_t>& pixels, UINT& w, UINT& h)
+{
+    const int  turns  = img->transformFlags & AVIF_TRANSFORM_IROT ? img->irot.angle & 3 : 0;  // anti-clockwise
+    const bool mirror = (img->transformFlags & AVIF_TRANSFORM_IMIR) != 0;
+    if (!turns && !mirror) return;
+    const UINT ow = turns & 1 ? h : w, oh = turns & 1 ? w : h;
+    std::vector<uint8_t> dst(pixels.size());
+    for (UINT y = 0; y < oh; ++y)
+        for (UINT x = 0; x < ow; ++x)
+        {
+            const UINT rx = mirror && img->imir.axis == 1 ? ow - 1 - x : x;
+            const UINT ry = mirror && img->imir.axis == 0 ? oh - 1 - y : y;
+            const UINT sx = turns == 0 ? rx : turns == 1 ? w - 1 - ry : turns == 2 ? w - 1 - rx : ry;
+            const UINT sy = turns == 0 ? ry : turns == 1 ? rx : turns == 2 ? h - 1 - ry : h - 1 - rx;
+            memcpy(&dst[(size_t(y) * ow + x) * 4], &pixels[(size_t(sy) * w + sx) * 4], 4);
+        }
+    pixels = std::move(dst);
+    w = ow;
+    h = oh;
+}
+
 static bool AvifFrameToPixels(avifDecoder* decoder, std::vector<uint8_t>& outPixels,
                                UINT& outW, UINT& outH)
 {
@@ -1656,6 +1807,7 @@ static bool AvifFrameToPixels(avifDecoder* decoder, std::vector<uint8_t>& outPix
     avifRGBImage rgb{};
     avifRGBImageSetDefaults(&rgb, img);
     rgb.format = AVIF_RGB_FORMAT_BGRA;
+    rgb.depth  = 8;  // the default is the file's own depth
     avifRGBImageAllocatePixels(&rgb);
 
     bool ok = (avifImageYUVToRGB(img, &rgb) == AVIF_RESULT_OK);
@@ -1670,7 +1822,57 @@ static bool AvifFrameToPixels(avifDecoder* decoder, std::vector<uint8_t>& outPix
                    static_cast<size_t>(outW) * 4);
     }
     avifRGBImageFreePixels(&rgb);
+    if (ok) ApplyAvifTransforms(img, outPixels, outW, outH);
     return ok;
+}
+
+// Shrinks the YUV planes first, so only the small picture is converted to RGB
+static bool DecodeAvifThumb(const std::wstring& path, UINT targetH,
+                            std::vector<uint8_t>& pixels, UINT& width, UINT& height)
+{
+    const auto data = ReadFileBytes(path);
+    if (data.size() < 12 || memcmp(&data[4], "ftyp", 4) != 0) return false;
+    avifDecoder* decoder = avifDecoderCreate();
+    if (!decoder) return false;
+    decoder->maxThreads = 1;
+    std::vector<uint8_t> icc;
+    bool ok = false;
+    if (avifDecoderSetIOMemory(decoder, data.data(), data.size()) == AVIF_RESULT_OK
+        && avifDecoderParse(decoder) == AVIF_RESULT_OK
+        && avifDecoderNextImage(decoder) == AVIF_RESULT_OK)
+    {
+        const avifImage* img = decoder->image;
+        icc.assign(img->icc.data, img->icc.data + img->icc.size);
+        const bool sideways = (img->transformFlags & AVIF_TRANSFORM_IROT) && (img->irot.angle & 1);
+        const UINT shownH = sideways ? img->width : img->height, shownW = sideways ? img->height : img->width;
+        UINT h = (std::min)(targetH, shownH);
+        UINT w = (std::max)(1u, UINT(uint64_t(shownW) * h / shownH));
+        if (sideways) std::swap(w, h);
+        const avifCropRect all = { 0, 0, img->width, img->height };
+        if (avifImage* view = avifImageCreateEmpty())
+        {
+            avifDiagnostics diag{};
+            if (avifImageSetViewRect(view, img, &all) == AVIF_RESULT_OK && avifImageScale(view, w, h, &diag) == AVIF_RESULT_OK)
+            {
+                avifRGBImage rgb{};
+                avifRGBImageSetDefaults(&rgb, view);
+                rgb.format = AVIF_RGB_FORMAT_BGRA;
+                rgb.depth  = 8;
+                pixels.resize(size_t(w) * h * 4);
+                rgb.pixels   = pixels.data();
+                rgb.rowBytes = w * 4;
+                ok = avifImageYUVToRGB(view, &rgb) == AVIF_RESULT_OK;
+                width = w; height = h;
+                if (ok) ApplyAvifTransforms(img, pixels, width, height);
+            }
+            avifImageDestroy(view);
+        }
+    }
+    avifDecoderDestroy(decoder);
+    if (!ok) return false;
+    if (!icc.empty()) ApplyIccProfile(pixels.data(), width, height, icc.data(), icc.size());
+    PremultiplyBGRA(pixels.data(), width, height);
+    return true;
 }
 
 static bool DecodeAVIF(const std::wstring& path, DecodeOutput& out, int maxThreads)
@@ -1722,8 +1924,8 @@ static bool DecodeAVIF(const std::wstring& path, DecodeOutput& out, int maxThrea
             PremultiplyBGRA(frame.pixels.data(), frame.width, frame.height);
             out.frames.push_back(std::move(frame));
         }
-        out.width  = decoder->image ? decoder->image->width  : 0;
-        out.height = decoder->image ? decoder->image->height : 0;
+        out.width  = out.frames.empty() ? 0 : out.frames[0].width;
+        out.height = out.frames.empty() ? 0 : out.frames[0].height;
         out.format = L"AVIF";
         avifDecoderDestroy(decoder);
         return !out.frames.empty();
@@ -2026,6 +2228,8 @@ static bool ExtractMetaAVIF(const std::wstring& path, DecodeOutput& out)
     {
         out.width  = decoder->image->width;
         out.height = decoder->image->height;
+        if ((decoder->image->transformFlags & AVIF_TRANSFORM_IROT) && (decoder->image->irot.angle & 1))
+            std::swap(out.width, out.height);
         if (decoder->image->exif.size > 0)
             ParseRawExif(decoder->image->exif.data, decoder->image->exif.size, out);
         if (decoder->image->icc.size > 0)
@@ -2225,6 +2429,9 @@ bool DecodeImageForThumbnail(const std::wstring& path, UINT targetH,
             std::wstring ext = path.substr(dot);
             for (auto& c : ext) c = static_cast<wchar_t>(towlower(c));
             skipWic = (ext == L".heic" || ext == L".heif");
+            // Windows may have codecs for these two, but they always decode and convert the whole picture
+            if (ext == L".jxl" && DecodeJxlThumb(path, targetH, pixelsOut, widthOut, heightOut)) return true;
+            if (ext == L".avif" && DecodeAvifThumb(path, targetH, pixelsOut, widthOut, heightOut)) return true;
         }
         if (!skipWic && DecodeThumbWithWIC(path, targetH, pixelsOut, widthOut, heightOut))
             return true;

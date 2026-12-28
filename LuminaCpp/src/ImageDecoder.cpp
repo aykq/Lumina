@@ -1236,8 +1236,17 @@ static bool DecodeHEIFWithWIC(const std::wstring& path, DecodeOutput& out, int m
     return true;
 }
 
+static const char* HeifDecoderId(const heif_image_handle* handle, bool gpu)
+{
+    if (!gpu) return nullptr;
+    heif_color_profile_nclx* nclx = nullptr;
+    const bool has = heif_image_handle_get_nclx_color_profile(handle, &nclx).code == heif_error_Ok && nclx;
+    if (nclx) heif_nclx_color_profile_free(nclx);
+    return has ? GpuHevc::kDecoderId : GpuHevc::kDecoderIdNoNclx;
+}
+
 static bool DecodeHEIFWithLibheif(const std::wstring& path, DecodeOutput& out, int maxThreads,
-                                  const char* decoderId = nullptr)
+                                  bool gpu = false)
 {
     auto data = ReadFileBytes(path);
     if (data.empty()) return false;
@@ -1305,7 +1314,7 @@ static bool DecodeHEIFWithLibheif(const std::wstring& path, DecodeOutput& out, i
     heif_image* img = nullptr;
     // libheif transformasyonları (EXIF yönelimi dahil) otomatik uygular
     heif_decoding_options* opts = heif_decoding_options_alloc();
-    opts->decoder_id = decoderId;
+    opts->decoder_id = HeifDecoderId(handle, gpu);
     err = heif_decode_image(handle, &img, heif_colorspace_RGB, heif_chroma_interleaved_RGBA, opts);
     heif_decoding_options_free(opts);
     if (err.code != heif_error_Ok)
@@ -1356,7 +1365,7 @@ static bool DecodeHEIFWithLibheif(const std::wstring& path, DecodeOutput& out, i
 
 // Averages a few samples per output pixel straight from the YCbCr planes: a filmstrip picture needs
 // about 1 in 2000 of the photo's pixels, so converting all of them to RGB first is wasted work.
-static bool DecodeHeifThumb(const std::wstring& path, UINT targetH, const char* decoderId,
+static bool DecodeHeifThumb(const std::wstring& path, UINT targetH, bool gpu,
                             std::vector<uint8_t>& pixels, UINT& width, UINT& height)
 {
     const auto data = ReadFileBytes(path);
@@ -1372,7 +1381,7 @@ static bool DecodeHeifThumb(const std::wstring& path, UINT targetH, const char* 
         icc.resize(heif_image_handle_get_raw_color_profile_size(handle));
         if (!icc.empty() && heif_image_handle_get_raw_color_profile(handle, icc.data()).code != heif_error_Ok) icc.clear();
         heif_decoding_options* opts = heif_decoding_options_alloc();
-        opts->decoder_id = decoderId;
+        opts->decoder_id = HeifDecoderId(handle, gpu);
         opts->output_image_nclx_profile_passthrough = 1;
         if (heif_decode_image(handle, &img, heif_colorspace_undefined, heif_chroma_undefined, opts).code != heif_error_Ok)
             img = nullptr;
@@ -1443,7 +1452,7 @@ static bool DecodeHeifThumb(const std::wstring& path, UINT targetH, const char* 
 
 static bool DecodeHEIF(const std::wstring& path, DecodeOutput& out, int maxThreads)
 {
-    if (GpuHevc::Ready() && DecodeHEIFWithLibheif(path, out, maxThreads, GpuHevc::kDecoderId)) return true;
+    if (GpuHevc::Ready() && DecodeHEIFWithLibheif(path, out, maxThreads, true)) return true;
     const bool libheifFirst = PreferLibheif(path);
     if (libheifFirst && DecodeHEIFWithLibheif(path, out, maxThreads)) return true;
     if (DecodeHEIFWithWIC(path, out, maxThreads)) return true;
@@ -2249,8 +2258,8 @@ bool DecodeImageForThumbnail(const std::wstring& path, UINT targetH,
                 }
                 if (!allowFullHeicDecode) return false;
                 // The Windows decoder would ignore the caller's low priority
-                if ((GpuHevc::Ready() && DecodeHeifThumb(path, targetH, GpuHevc::kDecoderId, pixelsOut, widthOut, heightOut))
-                    || (maxThreads == 1 && DecodeHeifThumb(path, targetH, nullptr, pixelsOut, widthOut, heightOut)))
+                if ((GpuHevc::Ready() && DecodeHeifThumb(path, targetH, true, pixelsOut, widthOut, heightOut))
+                    || (maxThreads == 1 && DecodeHeifThumb(path, targetH, false, pixelsOut, widthOut, heightOut)))
                     return true;
             }
         }

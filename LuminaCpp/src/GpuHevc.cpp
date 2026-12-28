@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <initguid.h>
 #include <d3d11.h>
+#include <dxgi1_6.h>
 #include <dxva.h>
 #include <libheif/heif.h>
 #include <libheif/heif_plugin.h>
@@ -14,6 +15,7 @@
 #include <vector>
 
 #pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "dxgi.lib")
 
 // Decodes HEVC stills with the graphics card's video decoder, as a libheif plugin.
 // Anything outside plain 8-bit 4:2:0 intra pictures is refused, and the caller falls back to libde265.
@@ -74,6 +76,7 @@ struct Headers
     uint32_t width = 0, height = 0;                       // coded size
     uint32_t cropL = 0, cropR = 0, cropT = 0, cropB = 0;  // in chroma samples
     bool haveSps = false, havePps = false, grey = false;
+    bool usualColour = false;   // full range, BT.601 or unspecified matrix
 };
 
 // Table 7-6 of the HEVC specification, in scan order
@@ -213,6 +216,20 @@ bool ParseSps(const uint8_t* nal, size_t size, Headers& h)
     p.sps_temporal_mvp_enabled_flag       = b.u(1);
     p.strong_intra_smoothing_enabled_flag = b.u(1);
     if (!b.ok()) return false;
+
+    if (b.u(1))  // VUI
+    {
+        if (b.u(1) && b.u(8) == 255) b.u(32);
+        if (b.u(1)) b.u(1);
+        if (b.u(1))
+        {
+            b.u(3);
+            const bool full = b.u(1);
+            uint32_t matrix = 2;
+            if (b.u(1)) { b.u(16); matrix = b.u(8); }
+            h.usualColour = b.ok() && full && (matrix == 2 || matrix == 5 || matrix == 6);
+        }
+    }
 
     const uint32_t minCb = 8u << p.log2_min_luma_coding_block_size_minus3;
     if (!h.width || !h.height || h.width % minCb || h.height % minCb) return false;
@@ -359,11 +376,29 @@ class Gpu
 public:
     std::mutex mutex;
 
+    // On laptops the integrated chip needs half the CPU time of the discrete card and leaves that one asleep
     bool Open()
+    {
+        IDXGIFactory6* factory = nullptr;
+        if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return Open(nullptr);
+        bool ok = false;
+        IDXGIAdapter1* adapter = nullptr;
+        for (UINT i = 0; !ok && SUCCEEDED(factory->EnumAdapterByGpuPreference(i, DXGI_GPU_PREFERENCE_MINIMUM_POWER, IID_PPV_ARGS(&adapter))); ++i)
+        {
+            DXGI_ADAPTER_DESC1 desc{};
+            adapter->GetDesc1(&desc);
+            ok = !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) && Open(adapter);
+            adapter->Release();
+        }
+        factory->Release();
+        return ok;
+    }
+
+    bool Open(IDXGIAdapter* adapter)
     {
         const UINT flags = D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
         BOOL ok = FALSE;
-        if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, nullptr, 0,
+        if (FAILED(D3D11CreateDevice(adapter, adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, nullptr, 0,
                                      D3D11_SDK_VERSION, &m_dev, nullptr, &m_ctx))
             || FAILED(m_dev->QueryInterface(IID_PPV_ARGS(&m_vdev)))
             || FAILED(m_vdev->CheckVideoDecoderFormat(&D3D11_DECODER_PROFILE_HEVC_VLD_MAIN, DXGI_FORMAT_NV12, &ok)) || !ok
@@ -459,6 +494,7 @@ struct Decoder
     std::vector<uint8_t> all;   // every NAL unit with its length, for grey pictures
     bool grey = false;
     bool refused = false;
+    bool needUsualColour = false;
 };
 
 const heif_error kOk     = { heif_error_Ok, heif_suberror_Unspecified, "Success" };
@@ -481,7 +517,7 @@ heif_error Push(void* raw, const void* data, size_t size, uintptr_t)
             d.headers = {};
             d.headers.haveSps = ParseSps(p, n, d.headers);
             d.grey    = d.headers.grey;
-            d.refused = !d.headers.haveSps && !d.grey;
+            d.refused = !d.grey && (!d.headers.haveSps || (d.needUsualColour && !d.headers.usualColour));
         }
         else if (type == 34) d.refused = !(d.headers.havePps = d.headers.haveSps && ParsePps(p, n, d.headers));
         else if (type == 19 || type == 20) d.slices.emplace_back(p, p + n);
@@ -580,7 +616,9 @@ heif_error DecodeNext(void* raw, heif_image** out, uintptr_t* userData, const he
     return kOk;
 }
 
-const heif_decoder_plugin kPlugin = {
+heif_decoder_plugin MakePlugin(const char* id, bool needUsualColour)
+{
+    heif_decoder_plugin p = {
     5,
     []() -> const char* { return "Lumina D3D11 HEVC"; },
     nullptr,
@@ -592,7 +630,7 @@ const heif_decoder_plugin kPlugin = {
     [](void* d, const void* data, size_t size) { return Push(d, data, size, 0); },
     [](void* d, heif_image** out) { return DecodeNext(d, out, nullptr, heif_get_global_security_limits()); },
     [](void*, int) {},
-    GpuHevc::kDecoderId,
+    id,
     [](void* d, heif_image** out, const heif_security_limits* l) { return DecodeNext(d, out, nullptr, l); },
     LIBHEIF_MAKE_VERSION(1, 21, 0),
     [](const heif_decoder_plugin_compressed_format_description* f) { return f->format == heif_compression_HEVC ? 1 : 0; },
@@ -600,7 +638,15 @@ const heif_decoder_plugin kPlugin = {
     Push,
     [](void*) { return kOk; },
     DecodeNext,
-};
+    };
+    if (needUsualColour)
+    {
+        p.new_decoder  = [](void** d) { *d = new Decoder(); static_cast<Decoder*>(*d)->needUsualColour = true; return kOk; };
+        p.new_decoder2 = [](void** d, const heif_decoder_plugin_options*)
+            { *d = new Decoder(); static_cast<Decoder*>(*d)->needUsualColour = true; return kOk; };
+    }
+    return p;
+}
 
 }  // namespace
 
@@ -609,8 +655,12 @@ static std::atomic<bool> g_enabled{false}, g_ready{false};
 void GpuHevc::Enable()
 {
     // libheif's plugin list has no lock: register before any thread decodes
-    g_enabled = heif_register_decoder_plugin(&kPlugin).code == heif_error_Ok;
+    static const heif_decoder_plugin plain = MakePlugin(kDecoderId, false), strict = MakePlugin(kDecoderIdNoNclx, true);
+    g_enabled = heif_register_decoder_plugin(&plain).code == heif_error_Ok
+             && heif_register_decoder_plugin(&strict).code == heif_error_Ok;
 }
+
+bool GpuHevc::Active() { return g_ready; }
 
 bool GpuHevc::Ready()
 {

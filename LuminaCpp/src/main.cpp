@@ -972,7 +972,7 @@ static void TriggerPrefetch()
         const auto now = std::chrono::steady_clock::now();
         g_bg.thumbsFirst = !browsing;
         g_bg.heavyAfter  = browsing ? now : now + kHeavyOpenDelay;
-        g_bg.thumbsAfter = GpuHevc::Ready() ? now : g_bg.heavyAfter;
+        g_bg.thumbsAfter = GpuHevc::Active() ? now : g_bg.heavyAfter;
     }
     g_bg.cv.notify_all();
 }

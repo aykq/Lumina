@@ -1483,7 +1483,14 @@ static void ResetViewState()
     float           keepStripH   = g_viewState.stripAnimHeight;
     LocationConsent keepConsent  = g_viewState.locationConsent;
     bool            keepHidden   = g_viewState.controlsHidden;
+    std::wstring    keepToast    = std::move(g_viewState.toastText);
+    const float     keepAlpha    = g_viewState.toastAlpha, keepAge = g_viewState.toastAgeMs;
+    const bool      keepDone     = g_viewState.toastDone;
     g_viewState = ViewState{};
+    g_viewState.toastText       = std::move(keepToast);
+    g_viewState.toastAlpha      = keepAlpha;
+    g_viewState.toastAgeMs      = keepAge;
+    g_viewState.toastDone       = keepDone;
     g_viewState.controlsHidden  = keepHidden;
     g_viewState.showInfoPanel   = keepPanel;
     g_viewState.panelAnimWidth  = keepAnimW;
@@ -2469,30 +2476,39 @@ static void DoSaveAs(HWND hwnd)
     }).detach();
 }
 
-static ULONGLONG g_toastFadeStart = 0;
-
-static void ShowToast(HWND hwnd, std::wstring text, bool autoHide)
-{
-    KillTimer(hwnd, kToastTimerID);
-    g_viewState.toastText  = std::move(text);
-    g_viewState.toastAlpha = g_viewState.toastText.empty() ? 0.0f : 1.0f;
-    g_toastFadeStart = 0;
-    if (autoHide) SetTimer(hwnd, kToastTimerID, 2500, nullptr);
-    InvalidateRect(hwnd, nullptr, FALSE);
-}
+static constexpr UINT kToastHoldMs = 2200;
+static double g_toastStartMs = 0.0;
+static UINT   g_toastHoldMs  = 0;
 
 static void Timer_Toast(HWND hwnd)
 {
-    const ULONGLONG now = GetTickCount64();
-    if (!g_toastFadeStart)
-    {
-        g_toastFadeStart = now;
+    constexpr double kFadeMs = 260.0;
+    const double age  = NowMs() - g_toastStartMs;
+    const double left = Toast::EnterMs + g_toastHoldMs - age;
+    g_viewState.toastAgeMs = static_cast<float>((std::min)(age, double(Toast::EnterMs)));
+    g_viewState.toastAlpha = 1.0f;
+    KillTimer(hwnd, kToastTimerID);
+    if (age < Toast::EnterMs)
         SetTimer(hwnd, kToastTimerID, kAnimIntervalMs, nullptr);
-        return;
+    else if (g_toastHoldMs && left > 0)
+        SetTimer(hwnd, kToastTimerID, static_cast<UINT>(left) + 1, nullptr);
+    else if (g_toastHoldMs)
+    {
+        g_viewState.toastAlpha = static_cast<float>((std::max)(0.0, 1.0 + left / kFadeMs));
+        if (g_viewState.toastAlpha > 0.0f) SetTimer(hwnd, kToastTimerID, kAnimIntervalMs, nullptr);
+        else                               g_viewState.toastText.clear();
     }
-    g_viewState.toastAlpha = 1.0f - static_cast<float>(now - g_toastFadeStart) / 400.0f;
-    if (g_viewState.toastAlpha <= 0.0f) ShowToast(hwnd, L"", false);
     InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+static void ShowToast(HWND hwnd, std::wstring text, UINT holdMs, bool done = false)
+{
+    const bool progress = !holdMs && !g_viewState.toastText.empty();
+    g_viewState.toastText = std::move(text);
+    g_viewState.toastDone = done;
+    g_toastHoldMs  = holdMs;
+    g_toastStartMs = NowMs() - (progress ? Toast::EnterMs : 0.0);
+    Timer_Toast(hwnd);
 }
 
 static int g_convertQuality[kConvertFormatCount] = {};
@@ -2602,7 +2618,7 @@ static LRESULT On_WM_BATCH_PROGRESS(HWND hwnd, WPARAM done, LPARAM total)
     if (g_batchRunning.load())
         ShowToast(hwnd, g_batchCancel.load() ? std::wstring(L"Stopping…")
             : L"Converting " + std::to_wstring((std::min)(static_cast<LPARAM>(done) + 1, total)) + L" of " + std::to_wstring(total)
-              + L" (Esc to stop)", false);
+              + L" (Esc to stop)", 0);
     return 0;
 }
 
@@ -2740,7 +2756,7 @@ static void ConvertFolder(HWND hwnd)
     const DWORD attr = GetFileAttributesW(outDir.c_str());
     if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY))
     {
-        ShowToast(hwnd, L"The JXL folder could not be created here", true);
+        ShowToast(hwnd, L"The JXL folder could not be created here", kToastHoldMs);
         return;
     }
 
@@ -2808,7 +2824,7 @@ static void DoConvertConfirmed(HWND hwnd)
     SaveConvertSettings();
     CloseConvertDialog(hwnd);
     SetWindowTextW(hwnd, L"Converting… — Lumina");
-    ShowToast(hwnd, L"Converting…", false);
+    ShowToast(hwnd, L"Converting…", 0);
 
     g_isSaving.store(true);
     auto* r      = new SaveDoneResult();
@@ -3349,7 +3365,7 @@ static void CopyPhoto(HWND hwnd)
 {
     if (g_edit.pixels.empty())
     {
-        if (g_viewState.editIsAnimated) ShowToast(hwnd, L"Animations can't be copied", true);
+        if (g_viewState.editIsAnimated) ShowToast(hwnd, L"Animations can't be copied", kToastHoldMs);
         return;
     }
     const auto dib = MakeDib(g_edit.pixels, g_edit.width, g_edit.height);
@@ -3366,7 +3382,7 @@ static void CopyPhoto(HWND hwnd)
         }
         if (!ok) GlobalFree(mem);
     }
-    ShowToast(hwnd, ok ? L"Photo copied" : L"The photo could not be copied", true);
+    ShowToast(hwnd, ok ? L"Photo copied" : L"The photo could not be copied", kToastHoldMs, ok);
 }
 
 static void OpenPhotoDialog(HWND hwnd)
@@ -3442,7 +3458,7 @@ static LRESULT On_WM_KEYDOWN(HWND hwnd, WPARAM wParam)
         if (g_batchRunning.load())
         {
             g_batchCancel.store(true);
-            ShowToast(hwnd, L"Stopping…", false);
+            ShowToast(hwnd, L"Stopping…", 0);
         }
         else if (g_fullScreen.active) ToggleFullScreen(hwnd);
         else                     CloseViewer(hwnd);
@@ -5042,8 +5058,7 @@ static LRESULT On_WM_SAVE_DONE(HWND hwnd, LPARAM lParam)
     }
     if (r->isBatch)
     {
-        ShowToast(hwnd, BatchSummary(r->batch), true);
-        SetTimer(hwnd, kToastTimerID, 8000, nullptr);
+        ShowToast(hwnd, BatchSummary(r->batch), 8000, r->batch.saved > 0 && !r->batch.stopped);
         delete r;
         return 0;
     }
@@ -5055,11 +5070,11 @@ static LRESULT On_WM_SAVE_DONE(HWND hwnd, LPARAM lParam)
         {
             ReloadIfShown(hwnd, r->savedPath);
             SetTimer(hwnd, kDirChangeTimerID, 200, nullptr);
-            ShowToast(hwnd, L"Saved as " + r->savedPath.substr(r->savedPath.find_last_of(L"\\/") + 1), true);
+            ShowToast(hwnd, L"Saved as " + r->savedPath.substr(r->savedPath.find_last_of(L"\\/") + 1), kToastHoldMs, true);
         }
         else
         {
-            ShowToast(hwnd, L"", false);
+            ShowToast(hwnd, L"", 0);
             g_viewState.noticeKind = r->isRepack ? 3 : 1;
             g_viewState.showUnsavedWarningDialog = true;
             g_viewState.deleteDlgHoverBtn   = 0;
@@ -5302,7 +5317,7 @@ static void OpenDropped(HWND hwnd, const std::vector<std::wstring>& paths)
     }
     if (photo.empty())
     {
-        ShowToast(hwnd, L"No photo Lumina can open", true);
+        ShowToast(hwnd, L"No photo Lumina can open", kToastHoldMs);
         return;
     }
 

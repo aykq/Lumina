@@ -853,7 +853,7 @@ TEST("Ctrl+C copies the photo on screen, unsaved edits included, C alone does no
     auto* bi = reinterpret_cast<BITMAPINFOHEADER*>(fake::clipboard.data());
     CHECK(bi->biWidth == 2 && bi->biHeight == 1 && bi->biBitCount == 32);
     CHECK(fake::clipboard[40] == 'a' && fake::clipboard[45] == 'a');
-    CHECK(g_viewState.toastText == L"Photo copied");
+    CHECK(g_viewState.toastText == L"Photo copied" && g_viewState.toastDone);
     fake::ctrl = false;
     Key(VK_OEM_6);
     fake::ctrl = true;
@@ -863,7 +863,34 @@ TEST("Ctrl+C copies the photo on screen, unsaved edits included, C alone does no
     CHECK(fake::clipboard[45] == 'a' || fake::clipboard[41] == 'a');  // the bottom row comes first
     fake::clipboardBusy = true;
     Key('C');
-    CHECK(g_viewState.toastText == L"The photo could not be copied");
+    CHECK(g_viewState.toastText == L"The photo could not be copied" && !g_viewState.toastDone);
+}
+TEST("a message eases in, stays while browsing, fades out and starts over when repeated")
+{
+    Open(L"a.jpg");
+    fake::ctrl = true;
+    auto at = [](double ms) { g_toastStartMs = NowMs() - ms; Timer_Toast(nullptr); };
+    Key('C');
+    CHECK(g_viewState.toastAgeMs < 50);
+    at(200);
+    CHECK(g_viewState.toastAgeMs >= 200 && g_viewState.toastAgeMs < Toast::EnterMs);
+    at(1000);
+    CHECK(g_viewState.toastAgeMs == Toast::EnterMs && g_viewState.toastAlpha == 1.0f);
+    fake::ctrl = false;
+    Key(VK_RIGHT); Pump(WM_DECODE_DONE);
+    CHECK(g_viewState.toastText == L"Photo copied" && g_viewState.toastDone);
+    at(Toast::EnterMs + kToastHoldMs + 130);
+    CHECK(g_viewState.toastAlpha > 0.2f && g_viewState.toastAlpha < 0.8f);
+    fake::ctrl = true;
+    Key('C');
+    CHECK(g_viewState.toastAgeMs < 50 && g_viewState.toastAlpha == 1.0f);
+    at(Toast::EnterMs + kToastHoldMs + 400);
+    CHECK(g_viewState.toastText.empty());
+    ShowToast(nullptr, L"1 of 2", 0);
+    ShowToast(nullptr, L"2 of 2", 0);
+    CHECK(g_viewState.toastAgeMs == Toast::EnterMs);
+    at(60000);
+    CHECK(g_viewState.toastText == L"2 of 2" && g_viewState.toastAlpha == 1.0f);
 }
 TEST("a copied transparent photo gets a white background")
 {
@@ -1243,6 +1270,7 @@ TEST("a stalled animation resumes without racing through the missed frames")
 
 int main()
 {
+    QueryPerformanceFrequency(&g_qpcFreq);
     g_renderer = new Renderer(nullptr);
     int rc = RunAll();
     ExitProcess(rc);

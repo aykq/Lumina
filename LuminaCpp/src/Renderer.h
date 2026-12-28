@@ -24,6 +24,8 @@ namespace ArrowLayout {
     constexpr float Radius = 8.0f;   // köşe yarıçapı
 }
 
+namespace Toast { inline constexpr float EnterMs = 420.0f; }
+
 struct ConvertFormatInfo
 {
     const wchar_t* label;
@@ -203,6 +205,8 @@ struct ViewState
 
     std::wstring toastText;               // short message above the strip; empty = none
     float        toastAlpha    = 0.0f;
+    float        toastAgeMs    = 0.0f;   // entrance animation, stops at Toast::EnterMs
+    bool         toastDone     = false;  // green check mark
     bool         controlsHidden = false;
 
     // Save bar buton durumları (0=yok, 1=Kaydet, 2=Kaydetme, 3=Ayrı Kaydet)

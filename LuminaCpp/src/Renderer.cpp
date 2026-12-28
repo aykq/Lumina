@@ -332,6 +332,7 @@ void Renderer::DrawNavArrows(const ViewState& vs)
 void Renderer::DrawIndexBar(const ViewState& vs)
 {
     if (vs.imageTotal <= 0) return;
+    if (!vs.toastText.empty()) return;
     if (vs.editDirty) return;       // save bar açıkken index bar gizlenir
     if (vs.indexBarAlpha <= 0.01f) return;
     if (!m_indexFormat || !m_overlayBrush || !m_whiteBrush) return;
@@ -1980,13 +1981,19 @@ void Renderer::DrawResizeDialog(const ViewState& vs)
 void Renderer::DrawToast(const ViewState& vs)
 {
     if (vs.toastText.empty() || vs.toastAlpha <= 0.01f) return;
-    if (!m_dwriteFactory || !m_btnFormat || !m_panelBgBrush || !m_separatorBrush || !m_whiteBrush) return;
+    if (!m_dwriteFactory || !m_btnFormat || !m_panelBgBrush || !m_separatorBrush || !m_whiteBrush || !m_saveBtnBrush) return;
 
-    constexpr float kH    = 36.0f;
-    constexpr float kPadX = 16.0f;
+    auto phase = [&](float from, float length) { return max(0.0f, min(1.0f, (vs.toastAgeMs - from) / length)); };
+    auto easeOut = [](float x) { return 1.0f - (1.0f - x) * (1.0f - x) * (1.0f - x); };
+    const float enter = easeOut(phase(0.0f, 220.0f));
+
+    constexpr float kH     = 40.0f;
+    constexpr float kPadX  = 18.0f;
+    constexpr float kIconR = 9.0f;
+    const float iconW = vs.toastDone ? 2.0f * kIconR + 10.0f : 0.0f;
     const D2D1_SIZE_F sz = m_renderTarget->GetSize();
     const float availW   = sz.width - vs.panelAnimWidth;
-    const float maxText  = min(420.0f, availW - 2.0f * (kPadX + 16.0f));
+    const float maxText  = min(640.0f, availW - iconW - 2.0f * (kPadX + 16.0f));
     if (maxText < 40.0f) return;
 
     IDWriteTextLayout* layout = nullptr;
@@ -2005,22 +2012,41 @@ void Renderer::DrawToast(const ViewState& vs)
     const float textW = min(maxText, tm.width + 1.0f);
     layout->SetMaxWidth(textW);
 
-    const float bottom = sz.height - vs.stripAnimHeight - 16.0f - (vs.editDirty ? 60.0f : 0.0f);
-    const float left   = (availW - textW) * 0.5f - kPadX;
+    const float bottom = sz.height - vs.stripAnimHeight - 16.0f - (vs.editDirty ? 60.0f : 0.0f)
+                       + 14.0f * (1.0f - enter);
+    const float left   = (availW - textW - iconW) * 0.5f - kPadX;
     const D2D1_ROUNDED_RECT rr = {
-        D2D1::RectF(left, bottom - kH, left + textW + 2.0f * kPadX, bottom), 8.0f, 8.0f };
+        D2D1::RectF(left, bottom - kH, left + iconW + textW + 2.0f * kPadX, bottom), kH * 0.5f, kH * 0.5f };
 
-    ID2D1SolidColorBrush* brushes[] = { m_panelBgBrush, m_separatorBrush, m_whiteBrush };
-    float saved[3];
-    for (int i = 0; i < 3; ++i)
+    ID2D1SolidColorBrush* brushes[] = { m_panelBgBrush, m_separatorBrush, m_whiteBrush, m_saveBtnBrush };
+    float saved[4];
+    for (int i = 0; i < 4; ++i)
     {
         saved[i] = brushes[i]->GetOpacity();
-        brushes[i]->SetOpacity(saved[i] * vs.toastAlpha);
+        brushes[i]->SetOpacity(saved[i] * vs.toastAlpha * enter);
     }
     m_renderTarget->FillRoundedRectangle(rr, m_panelBgBrush);
     m_renderTarget->DrawRoundedRectangle(rr, m_separatorBrush, 1.0f);
-    m_renderTarget->DrawTextLayout(D2D1::Point2F(left + kPadX, bottom - kH), layout, m_whiteBrush);
-    for (int i = 0; i < 3; ++i) brushes[i]->SetOpacity(saved[i]);
+    m_renderTarget->DrawTextLayout(D2D1::Point2F(left + kPadX + iconW, bottom - kH), layout, m_whiteBrush);
+    if (vs.toastDone)
+    {
+        const float x   = phase(80.0f, 220.0f) - 1.0f;
+        const float pop = max(0.0f, 1.0f + 2.7f * x * x * x + 1.7f * x * x);  // grows slightly past full size, then settles
+        const D2D1_POINT_2F c = { left + kPadX + kIconR, bottom - kH * 0.5f };
+        m_renderTarget->FillEllipse(D2D1::Ellipse(c, kIconR * pop, kIconR * pop), m_saveBtnBrush);
+
+        const D2D1_POINT_2F p[] = { { c.x - 4.0f, c.y + 0.3f }, { c.x - 1.2f, c.y + 3.1f }, { c.x + 4.2f, c.y - 2.8f } };
+        const float drawn = phase(220.0f, 200.0f) * 3.0f;
+        auto stroke = [&](int i, float part) {
+            if (part <= 0.0f) return;
+            part = min(1.0f, part);
+            m_renderTarget->DrawLine(p[i], { p[i].x + (p[i + 1].x - p[i].x) * part, p[i].y + (p[i + 1].y - p[i].y) * part },
+                                     m_whiteBrush, 2.0f);
+        };
+        stroke(0, drawn);
+        stroke(1, (drawn - 1.0f) * 0.5f);
+    }
+    for (int i = 0; i < 4; ++i) brushes[i]->SetOpacity(saved[i]);
     layout->Release();
 }
 

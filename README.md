@@ -26,8 +26,10 @@ Lumina is a native Windows photo viewer built with C++23, Win32, and Direct2D. I
 - **Prefetch cache**: ±2-photo lookahead for instant folder navigation
 - **Filmstrip bar**: scrollable thumbnail strip at the bottom (toggle with **F**)
 - **Photo editing**: 90° rotation, free-angle horizon correction, crop (free + fixed ratio 1:1 / 4:3 / 16:9 / …), resize
-- **Format conversion**: the ⇄ button in the top-left toolbar or `Ctrl+Shift+S` saves a copy as JPEG, PNG, WebP, HEIC, BMP, TIFF, JPEG XL, or AVIF with per-format quality settings that are remembered; EXIF and GPS data are carried over and the original stays untouched
-- **Lossless JPEG ↔ JPEG XL**: repacks a JPEG as a smaller JXL without touching the image, and turns that JXL back into the original file byte for byte
+- **Full screen**: `F11` shows only the photo; the buttons and the cursor disappear while the mouse rests
+- **Copy and paste**: `Ctrl+C` puts the photo on the clipboard, ready to paste into a chat or document
+- **Format conversion**: the ⇄ button in the top-left toolbar or `Ctrl+Shift+S` saves a copy as JPEG, PNG, WebP, HEIC, BMP, TIFF, JPEG XL, or AVIF with per-format quality settings that are remembered and an optional size limit; EXIF and GPS data are carried over and the original stays untouched
+- **Lossless JPEG ↔ JPEG XL**: repacks a JPEG as a smaller JXL without touching the image, and turns that JXL back into the original file byte for byte. Works on a single photo or on every JPEG in the folder at once; the JPEGs are kept
 - **Drag and drop**: drop a photo or a folder on the window to open it, no default app change needed
 - **Explorer thumbnails**: `LuminaShell.dll` adds thumbnail support for HEIC, JXL, AVIF, and WebP
 - **Multi-instance**: every Explorer double-click opens an independent, isolated window
@@ -48,11 +50,11 @@ Lumina is a native Windows photo viewer built with C++23, Win32, and Direct2D. I
 | AVIF | `.avif` | ✅ | ✅ |
 
 ## Screenshots
-will be added later...
-<!-- screenshot: main viewer -->
-<!-- screenshot: info panel with GPS map -->
-<!-- screenshot: filmstrip bar -->
-<!-- screenshot: Explorer thumbnails (HEIC/JXL) -->
+![Main window with the filmstrip](Assets/screenshots/main.jpg)
+
+![Info panel with EXIF data and a map](Assets/screenshots/info.jpg)
+
+![Convert dialog](Assets/screenshots/convert.jpg)
 
 ## Installation
 
@@ -82,13 +84,18 @@ The installer is not Authenticode-signed. Windows Defender SmartScreen may show 
 | `Ctrl+←` / `Ctrl+→` | Rotate 90° CCW / CW |
 | `[` / `]` | Rotate 90° CCW / CW (alternate) |
 | `Delete` | Delete current photo |
+| `F11` | Full screen |
+| `Ctrl+O` | Open a photo |
+| `Ctrl+C` | Copy the photo |
 | `Ctrl+Shift+S` | Convert format |
+| `+` / `-` / `0` | Zoom in / zoom out / fit to window |
 | `I` | Toggle info / metadata panel |
 | `F` | Toggle filmstrip bar |
 | `T` | Toggle 12 h / 24 h time format |
-| `Esc` / `Ctrl+W` | Close window |
+| `Esc` | Leave full screen, or close the window |
+| `Ctrl+W` | Close window |
 | Double-click | 2.5× zoom / reset to fit |
-| Scroll wheel | Zoom in / out (10% steps) |
+| Scroll wheel | Zoom in / out (15% steps) |
 | Drag | Pan |
 
 ## Building from Source

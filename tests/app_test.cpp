@@ -1062,6 +1062,10 @@ TEST("a whole folder of JPEGs becomes JXL copies, existing ones and failures are
     CreateDirectoryW((d + L"\\JXL").c_str(), nullptr);
     WriteText(d + L"\\JXL\\c.jxl", "keep");
     WriteText(d + L"\\a.jpg", "aaaa");
+    const FILETIME old = { 1u << 30, 30000000 };
+    HANDLE hf = CreateFileW((d + L"\\a.jpg").c_str(), FILE_WRITE_ATTRIBUTES, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    SetFileTime(hf, &old, nullptr, &old);
+    CloseHandle(hf);
     g_blockSave = true;
     Key(VK_RETURN);
     CHECK(g_batchRunning && !g_viewState.showConvertDialog && fake::title.find(L"Converting") == std::wstring::npos);
@@ -1071,14 +1075,14 @@ TEST("a whole folder of JPEGs becomes JXL copies, existing ones and failures are
     CHECK(!g_batchRunning && !g_isSaving);
     CHECK(g_batchSources.size() == 3);
     CHECK(Exists(d + L"\\JXL\\a.jxl") && ReadAll(d + L"\\JXL\\c.jxl") == "keep" && !Exists(d + L"\\JXL\\bad.jxl"));
-    CHECK(Exists(d + L"\\JXL\\A.jpeg.jxl") || Exists(d + L"\\JXL\\a.jpg.jxl"));
+    CHECK(Exists(d + L"\\JXL\\a.jpg.jxl"));
     CHECK(ReadAll(d + L"\\a.jpg") == "aaaa" && Exists(d + L"\\A.jpeg") && Exists(d + L"\\c.JPG"));
     CHECK(g_viewState.toastText.starts_with(L"2 photos saved in the JXL folder"));
     CHECK(g_viewState.toastText.ends_with(L"1 already there · 1 could not be converted"));
     WIN32_FILE_ATTRIBUTE_DATA s{}, t{};
     GetFileAttributesExW((d + L"\\a.jpg").c_str(), GetFileExInfoStandard, &s);
-    GetFileAttributesExW((d + L"\\JXL\\a.jxl").c_str(), GetFileExInfoStandard, &t);
-    if (Exists(d + L"\\JXL\\A.jpeg.jxl")) CHECK(CompareFileTime(&s.ftLastWriteTime, &t.ftLastWriteTime) == 0);
+    GetFileAttributesExW((d + L"\\JXL\\a.jpg.jxl").c_str(), GetFileExInfoStandard, &t);
+    CHECK(s.ftLastWriteTime.dwLowDateTime == 1u << 30 && CompareFileTime(&s.ftLastWriteTime, &t.ftLastWriteTime) == 0);
     fake::registry.clear();
 }
 TEST("Esc stops a folder conversion after the current photo, closing the window does too")

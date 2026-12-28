@@ -2137,7 +2137,7 @@ void Renderer::DrawConvertDialog(const ViewState& vs)
         m_renderTarget->DrawText(txt, static_cast<UINT32>(wcslen(txt)), m_btnFormat, out, m_whiteBrush);
     };
     auto DrawLabel = [&](float rowTop, const wchar_t* txt) {
-        D2D1_RECT_F r = D2D1::RectF(labelX, rowTop, labelX + labelW, rowTop + kRowH);
+        D2D1_RECT_F r = D2D1::RectF(labelX, rowTop + 6.0f, labelX + labelW, rowTop + kRowH);
         m_renderTarget->DrawText(txt, static_cast<UINT32>(wcslen(txt)), m_labelFormat, r, m_grayBrush);
     };
 
@@ -2210,8 +2210,10 @@ void Renderer::DrawConvertDialog(const ViewState& vs)
 
         const ConvertDims out = ConvertOutputSize(vs);
         const std::wstring dims = std::to_wstring(out.w) + L" × " + std::to_wstring(out.h);
+        m_btnFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
         m_renderTarget->DrawText(dims.c_str(), static_cast<UINT32>(dims.size()), m_btnFormat,
-            D2D1::RectF(dlgRight - kPadX - 120.0f, dlgTop + kPadY - 4.0f, dlgRight - kPadX, dlgTop + kPadY + 24.0f), m_grayBrush);
+            D2D1::RectF(dlgRight - kPadX - 160.0f, dlgTop + kPadY - 4.0f, dlgRight - kPadX, dlgTop + kPadY + 24.0f), m_grayBrush);
+        m_btnFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
     }
 
     const float sepY = dlgBottom - kBtnH - kPadY - 8.0f;

@@ -6,7 +6,8 @@ beside the executable. The viewer includes the x64 Visual C++ runtime
 files it needs. No administrator access is required to view photos.
 
 To open a photo, drop it (or a folder) on the Lumina window or on
-Lumina.exe. You do not need to change your default photo app.
+Lumina.exe, or press Ctrl+O. You do not need to change your default
+photo app.
 
 Preferences and window placement are stored in data\settings.ini.
 The location cache in data\location_cache.txt may contain private

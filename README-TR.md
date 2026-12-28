@@ -26,9 +26,11 @@ Lumina, C++23, Win32 ve Direct2D ile yazılmış yerli bir Windows fotoğraf gö
 - **Prefetch cache**: anında klasör gezintisi için ±2 fotoğraf önbelleği
 - **Filmstrip çubuğu**: altta kaydırılabilir küçük resim şeridi (**F** tuşu ile aç/kapat)
 - **Fotoğraf düzenleme**: 90° döndürme, serbest açı ufuk düzeltme, kırpma (serbest + 1:1 / 4:3 / 16:9 / …), yeniden boyutlandırma
-- **Kayıpsız JPEG ↔ JPEG XL**: JPEG dosyasını görüntüye dokunmadan daha küçük bir JXL yapar, o JXL dosyasını da birebir aynı JPEG dosyasına geri çevirir
+- **Kayıpsız JPEG ↔ JPEG XL**: JPEG dosyasını görüntüye dokunmadan daha küçük bir JXL yapar, o JXL dosyasını da birebir aynı JPEG dosyasına geri çevirir. Tek fotoğrafta veya klasördeki tüm JPEG dosyalarında çalışır; JPEG dosyaları yerinde kalır
 - **Sürükle bırak**: açmak için fotoğrafı veya klasörü pencereye bırakın, varsayılan uygulamayı değiştirmek gerekmez
-- **Format dönüştürme**: sol üstteki araç çubuğunda bulunan ⇄ butonu veya `Ctrl+Shift+S` bir kopyayı JPEG, PNG, WebP, HEIC, BMP, TIFF, JPEG XL veya AVIF olarak, formata özel, hatırlanan kalite ayarıyla kaydeder; EXIF ve GPS bilgileri taşınır, orijinal dosya değişmez
+- **Tam ekran**: `F11` yalnız fotoğrafı gösterir; fare durduğunda butonlar ve imleç kaybolur
+- **Kopyala yapıştır**: `Ctrl+C` fotoğrafı panoya alır, sohbete veya belgeye yapıştırabilirsiniz
+- **Format dönüştürme**: sol üstteki araç çubuğunda bulunan ⇄ butonu veya `Ctrl+Shift+S` bir kopyayı JPEG, PNG, WebP, HEIC, BMP, TIFF, JPEG XL veya AVIF olarak, formata özel, hatırlanan kalite ayarıyla ve isteğe bağlı boyut sınırıyla kaydeder; EXIF ve GPS bilgileri taşınır, orijinal dosya değişmez
 - **Explorer küçük resimleri**: `LuminaShell.dll`, HEIC, JXL, AVIF ve WebP için Explorer önizlemesi ekler
 - **Çoklu örnek**: Explorer'dan her çift tıklama bağımsız bir pencere açar
 
@@ -49,10 +51,11 @@ Lumina, C++23, Win32 ve Direct2D ile yazılmış yerli bir Windows fotoğraf gö
 
 ## Ekran Görüntüleri
 
-<!-- screenshot: ana görüntüleyici -->
-<!-- screenshot: GPS haritası ile bilgi paneli -->
-<!-- screenshot: filmstrip çubuğu -->
-<!-- screenshot: Explorer küçük resimleri (HEIC/JXL) -->
+![Filmstrip ile ana pencere](Assets/screenshots/main.jpg)
+
+![EXIF bilgileri ve harita ile bilgi paneli](Assets/screenshots/info.jpg)
+
+![Dönüştürme penceresi](Assets/screenshots/convert.jpg)
 
 ## Kurulum
 
@@ -82,13 +85,18 @@ Yükleyici Authenticode ile imzalanmamıştır. İlk çalıştırmada Windows De
 | `Ctrl+←` / `Ctrl+→` | 90° sola / sağa döndür |
 | `[` / `]` | 90° sola / sağa döndür (alternatif) |
 | `Delete` | Mevcut fotoğrafı sil |
+| `F11` | Tam ekran |
+| `Ctrl+O` | Fotoğraf aç |
+| `Ctrl+C` | Fotoğrafı kopyala |
 | `Ctrl+Shift+S` | Format dönüştür |
+| `+` / `-` / `0` | Yaklaştır / uzaklaştır / pencereye sığdır |
 | `I` | Bilgi / metadata panelini aç/kapat |
 | `F` | Filmstrip çubuğunu aç/kapat |
 | `T` | 12 sa / 24 sa saat formatını değiştir |
-| `Esc` / `Ctrl+W` | Pencereyi kapat |
+| `Esc` | Tam ekrandan çık veya pencereyi kapat |
+| `Ctrl+W` | Pencereyi kapat |
 | Çift tıklama | 2,5× zoom / sığdır sıfırla |
-| Fare tekerleği | Yaklaştır / uzaklaştır (%10 adımlarla) |
+| Fare tekerleği | Yaklaştır / uzaklaştır (%15 adımlarla) |
 | Sürükleme | Kaydır (pan) |
 
 ## Kaynak Koddan Derleme

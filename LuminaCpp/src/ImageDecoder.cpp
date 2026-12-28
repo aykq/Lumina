@@ -7,6 +7,9 @@
 #include <wincodec.h>
 #include <wincodecsdk.h>   // IWICMetadataBlockReader/Writer, IWICMetadataQueryWriter
 #include <cwchar>
+#include <csetjmp>
+#include <cstdio>
+#include <functional>
 #include <cstring>  // memcpy
 #include <thread>
 #include <cmath>    // std::pow, std::floor, std::tan, std::cos, std::log
@@ -24,6 +27,7 @@
 #include <jxl/encode.h>
 #include <brotli/decode.h>  // JXL "brob" (brotli-compressed) metadata boxes
 #include <avif/avif.h>
+#include <jpeglib.h>
 
 #pragma comment(lib, "libwebpdemux.lib")
 #pragma comment(lib, "libwebpmux.lib")
@@ -291,6 +295,15 @@ static std::wstring WicQueryGPSAltitude(IWICMetadataQueryReader* r,
     return result;
 }
 
+static void ForBands(UINT h, int threads, const std::function<void(UINT, UINT)>& work)
+{
+    const UINT bands = static_cast<UINT>((std::max)(1, (std::min)((std::min)(threads, 8), static_cast<int>(h / 256))));
+    auto y = [&](UINT i) { return static_cast<UINT>(static_cast<uint64_t>(h) * i / bands); };
+    std::vector<std::jthread> workers;
+    for (UINT i = 1; i < bands; ++i) workers.emplace_back([&, i] { work(y(i), y(i + 1)); });
+    work(0, y(1));
+}
+
 // ─── ICC renk profili → sRGB dönüşümü (lcms2) ────────────────────────────────
 // Piksel tamponu BGRA düz alfa (premultiply öncesi) olmalıdır.
 // Profil adını (Description) döner; dönüşüm uygulanamadıysa sadece adı döner.
@@ -343,21 +356,142 @@ static std::wstring ApplyIccProfile(uint8_t* pixels, UINT w, UINT h,
         if (same) { cmsDeleteTransform(xform); return profileName; }
     }
 
-    const UINT bands = static_cast<UINT>(max(1, min(min(threads, 8), static_cast<int>(h / 256))));
-    auto convertBand = [&](UINT i) {
-        const UINT y0 = static_cast<UINT>(static_cast<uint64_t>(h) * i / bands);
-        const UINT y1 = static_cast<UINT>(static_cast<uint64_t>(h) * (i + 1) / bands);
+    ForBands(h, threads, [&](UINT y0, UINT y1)
+    {
         uint8_t* p = pixels + static_cast<size_t>(y0) * w * 4;
         cmsDoTransform(xform, p, p, static_cast<cmsUInt32Number>(w) * (y1 - y0));
-    };
-    {
-        std::vector<std::jthread> workers;
-        for (UINT i = 1; i < bands; ++i) workers.emplace_back(convertBand, i);
-        convertBand(0);
-    }
+    });
     cmsDeleteTransform(xform);
 
     return profileName;
+}
+
+// Straight-alpha pixels as decoded -> sRGB, premultiplied BGRA. Returns the profile's name.
+static std::wstring FinishPixels(std::vector<uint8_t>& pixels, UINT w, UINT h, const std::vector<uint8_t>& icc,
+                                 bool swapRB, int threads)
+{
+    const size_t stride = static_cast<size_t>(w) * 4;
+    std::wstring name;
+    if (!icc.empty())
+    {
+        if (swapRB) ForBands(h, threads, [&](UINT a, UINT b) { SwapRB(&pixels[a * stride], w, b - a); });
+        name = ApplyIccProfile(pixels.data(), w, h, icc.data(), icc.size(), threads);
+        swapRB = false;
+    }
+    ForBands(h, threads, [&](UINT a, UINT b)
+    {
+        if (swapRB) SwapRBAndPremultiply(&pixels[a * stride], w, b - a);
+        else        PremultiplyBGRA(&pixels[a * stride], w, b - a);
+    });
+    return name;
+}
+
+// Copies rows y0.. of a W x H picture to where an EXIF orientation of 2-8 puts them in dst
+static void OrientRows(const uint32_t* src, UINT y0, UINT rows, UINT W, UINT H, UINT16 orientation, uint32_t* dst)
+{
+    const bool sideways   = orientation >= 5;
+    const bool mirrorX    = orientation == 2 || orientation == 3 || orientation == 7 || orientation == 8;
+    const bool mirrorY    = orientation == 3 || orientation == 4 || orientation == 6 || orientation == 7;
+    const ptrdiff_t perX  = (mirrorX ? -1 : 1) * (sideways ? ptrdiff_t(H) : 1);
+    const ptrdiff_t perY  = (mirrorY ? -1 : 1) * (sideways ? 1 : ptrdiff_t(W));
+    const ptrdiff_t start = (mirrorX ? -perX * ptrdiff_t(W - 1) : 0) + (mirrorY ? -perY * ptrdiff_t(H - 1) : 0);
+    constexpr UINT kBlock = 32;
+    for (UINT by = 0; by < rows; by += kBlock)
+        for (UINT x = 0; x < W; ++x)
+        {
+            const uint32_t* s = src + size_t(by) * W + x;
+            uint32_t*       d = dst + start + ptrdiff_t(x) * perX + ptrdiff_t(y0 + by) * perY;
+            for (UINT y = by; y < (std::min)(by + kBlock, rows); ++y, s += W, d += perY) *d = *s;
+        }
+}
+
+static void OrientPixels(std::vector<uint8_t>& pixels, UINT& w, UINT& h, UINT16 orientation, int threads)
+{
+    if (orientation < 2 || orientation > 8) return;
+    std::vector<uint8_t> turned(pixels.size());
+    const auto* src = reinterpret_cast<const uint32_t*>(pixels.data());
+    auto*       dst = reinterpret_cast<uint32_t*>(turned.data());
+    ForBands(h, threads, [&](UINT a, UINT b) { OrientRows(src + size_t(a) * w, a, b - a, w, h, orientation, dst); });
+    if (orientation >= 5) std::swap(w, h);
+    pixels.swap(turned);
+}
+
+// Opaque BGRA straight from libjpeg-turbo, much faster than Windows' decoder. With minW/minH set it may return
+// a 1/2, 1/4 or 1/8 picture that is still twice that large. False leaves the file to Windows: CMYK, damaged data.
+// No C++ object may be created after setjmp: an error jumps past its destructor.
+static bool DecodeJpegPixels(const std::vector<uint8_t>& file, UINT minW, UINT minH,
+                             std::vector<uint8_t>& pixels, UINT& w, UINT& h, UINT16 orientation = 1)
+{
+    struct JpegError
+    {
+        jpeg_error_mgr base;
+        jmp_buf        jump;
+    };
+    constexpr UINT         kRows = 32;
+    std::vector<uint8_t>   strip;
+    const bool             turn = orientation >= 2 && orientation <= 8;
+    jpeg_decompress_struct c{};
+    JpegError              e{};
+    c.err = jpeg_std_error(&e.base);
+    e.base.error_exit     = [](j_common_ptr p) { longjmp(reinterpret_cast<JpegError*>(p->err)->jump, 1); };
+    e.base.output_message = [](j_common_ptr) {};
+#pragma warning(suppress: 4611)
+    if (setjmp(e.jump))
+    {
+        jpeg_destroy_decompress(&c);
+        pixels.clear();
+        return false;
+    }
+    jpeg_create_decompress(&c);
+    jpeg_mem_src(&c, file.data(), static_cast<unsigned long>(file.size()));
+    jpeg_read_header(&c, TRUE);
+    bool ok = c.num_components == 1 || (c.num_components == 3 && c.jpeg_color_space != JCS_UNKNOWN);
+    if (ok)
+    {
+        c.out_color_space = JCS_EXT_BGRA;
+        c.scale_num       = 1;
+        c.scale_denom     = 1;
+        while (minW && minH && c.scale_denom < 8
+               && c.image_width / (c.scale_denom * 4) >= minW && c.image_height / (c.scale_denom * 4) >= minH)
+            c.scale_denom *= 2;
+        if (c.scale_denom == 8 && c.progressive_mode)
+        {
+            // A 1/8 picture needs only the first scans of a progressive file, the ones holding block averages
+            c.buffered_image     = TRUE;
+            c.do_block_smoothing = FALSE;
+            jpeg_start_decompress(&c);
+            for (int st = 0; st != JPEG_REACHED_EOI;)
+            {
+                st = jpeg_consume_input(&c);
+                bool all = st == JPEG_SCAN_COMPLETED;
+                for (int i = 0; all && i < c.num_components; ++i) all = c.coef_bits[i][0] >= 0;
+                if (all) break;
+            }
+            jpeg_start_output(&c, c.input_scan_number);
+        }
+        else jpeg_start_decompress(&c);
+
+        w = c.output_width;
+        h = c.output_height;
+        pixels.resize(static_cast<size_t>(w) * h * 4);
+        if (turn) strip.resize(static_cast<size_t>(w) * kRows * 4);
+        while (c.output_scanline < h)
+        {
+            const UINT top = c.output_scanline, count = (std::min)(kRows, h - top);
+            uint8_t*   to  = turn ? strip.data() : pixels.data() + static_cast<size_t>(top) * w * 4;
+            JSAMPROW   rows[kRows];
+            for (UINT i = 0; i < count; ++i) rows[i] = to + static_cast<size_t>(i) * w * 4;
+            while (c.output_scanline < top + count)
+                jpeg_read_scanlines(&c, rows + (c.output_scanline - top), top + count - c.output_scanline);
+            if (turn) OrientRows(reinterpret_cast<const uint32_t*>(to), top, count, w, h, orientation,
+                                 reinterpret_cast<uint32_t*>(pixels.data()));
+        }
+        if (turn && orientation >= 5) std::swap(w, h);
+        ok = e.base.num_warnings == 0;
+    }
+    jpeg_destroy_decompress(&c);
+    if (!ok) pixels.clear();
+    return ok;
 }
 
 // ─── Ham EXIF (TIFF-IFD) ayrıştırıcı ─────────────────────────────────────────
@@ -798,6 +932,8 @@ static bool DecodeWithWIC(const std::wstring& path, DecodeOutput& out, int maxTh
         &decoder);
     if (FAILED(hr)) { wic->Release(); return false; }
 
+    GUID container{};
+    decoder->GetContainerFormat(&container);
     IWICBitmapFrameDecode* frame = nullptr;
     hr = decoder->GetFrame(0, &frame);
     decoder->Release();
@@ -809,67 +945,35 @@ static bool DecodeWithWIC(const std::wstring& path, DecodeOutput& out, int maxTh
     WicReadFrameMeta(wic, frame, out, orientation, wicIccData);
     ReadPngExif(path, out);
 
-    // Format dönüştürücü: 32bppBGRA (düz alfa) — ICC uygulandıktan sonra manuel premultiply
-    IWICFormatConverter* converter = nullptr;
-    hr = wic->CreateFormatConverter(&converter);
-    if (FAILED(hr)) { frame->Release(); wic->Release(); return false; }
-
-    hr = converter->Initialize(frame, GUID_WICPixelFormat32bppBGRA,
-                               WICBitmapDitherTypeNone, nullptr, 0.0f,
-                               WICBitmapPaletteTypeMedianCut);
-    frame->Release();
-    if (FAILED(hr)) { converter->Release(); wic->Release(); return false; }
-
-    // EXIF yönelimini flip/rotator ile uygula
-    WICBitmapTransformOptions transform = ExifOrientationToTransform(orientation);
-    IWICBitmapSource*     source  = converter;
-    IWICBitmapFlipRotator* rotator = nullptr;
-
-    if (transform != WICBitmapTransformRotate0)
+    const int threads = ResolveDecodeThreads(maxThreads);
+    if (container != GUID_ContainerFormatJpeg
+        || !DecodeJpegPixels(ReadFileBytes(path), 0, 0, out.pixels, out.width, out.height, orientation))
     {
-        // Rotating straight from the decoder makes WIC re-decode the file for every strip of columns
-        IWICBitmap* cached = nullptr;
-        if (SUCCEEDED(wic->CreateBitmapFromSource(converter, WICBitmapCacheOnLoad, &cached))
-            && SUCCEEDED(wic->CreateBitmapFlipRotator(&rotator)))
+        // 32bppBGRA (düz alfa) — ICC uygulandıktan sonra manuel premultiply
+        IWICFormatConverter* converter = nullptr;
+        hr = wic->CreateFormatConverter(&converter);
+        if (SUCCEEDED(hr))
+            hr = converter->Initialize(frame, GUID_WICPixelFormat32bppBGRA,
+                                       WICBitmapDitherTypeNone, nullptr, 0.0f,
+                                       WICBitmapPaletteTypeMedianCut);
+        if (SUCCEEDED(hr)) hr = converter->GetSize(&out.width, &out.height);
+        if (SUCCEEDED(hr))
         {
-            if (SUCCEEDED(rotator->Initialize(cached, transform)))
-                source = rotator;
-            else
-            {
-                rotator->Release();
-                rotator = nullptr;
-            }
+            const UINT stride = out.width * 4;
+            out.pixels.resize(static_cast<size_t>(stride) * out.height);
+            hr = converter->CopyPixels(nullptr, stride, static_cast<UINT>(out.pixels.size()), out.pixels.data());
         }
-        if (cached) cached->Release();
+        if (FAILED(hr)) out.pixels.clear();
+        if (converter) converter->Release();
+        if (!out.pixels.empty()) OrientPixels(out.pixels, out.width, out.height, orientation, threads);
     }
-
-    UINT w = 0, h = 0;
-    source->GetSize(&w, &h);  // 90/270 dönüşte w ve h yer değiştirir
-    out.width  = w;
-    out.height = h;
-
-    const UINT stride = w * 4;
-    out.pixels.resize(static_cast<size_t>(stride) * h);
-    hr = source->CopyPixels(nullptr, stride,
-                            static_cast<UINT>(out.pixels.size()),
-                            out.pixels.data());
-    if (FAILED(hr)) out.pixels.clear();
-
-    if (rotator)  rotator->Release();
-    converter->Release();
+    frame->Release();
     wic->Release();
+    if (out.pixels.empty()) return false;
 
-    if (!out.pixels.empty())
-    {
-        // ICC dönüşümü (varsa) → sRGB'ye çevir, sonra pre-multiply
-        // out.iccProfileName WicReadFrameMeta tarafından zaten set edildi.
-        if (!wicIccData.empty())
-            ApplyIccProfile(out.pixels.data(), out.width, out.height,
-                            wicIccData.data(), wicIccData.size(), ResolveDecodeThreads(maxThreads));
-        PremultiplyBGRA(out.pixels.data(), out.width, out.height);
-    }
-
-    return !out.pixels.empty();
+    // out.iccProfileName WicReadFrameMeta tarafından zaten set edildi.
+    FinishPixels(out.pixels, out.width, out.height, wicIccData, false, threads);
+    return true;
 }
 
 // ─── Animated GIF ────────────────────────────────────────────────────────────
@@ -1029,7 +1133,7 @@ static bool DecodeAnimatedGif(const std::wstring& path, DecodeOutput& out)
 
 // ─── WebP decoder (libwebp) ───────────────────────────────────────────────────
 
-static bool DecodeWebP(const std::wstring& path, DecodeOutput& out)
+static bool DecodeWebP(const std::wstring& path, DecodeOutput& out, int maxThreads)
 {
     auto data = ReadFileBytes(path);
     if (data.empty()) return false;
@@ -1058,7 +1162,24 @@ static bool DecodeWebP(const std::wstring& path, DecodeOutput& out)
         }
     }
 
-    // Frame sayısını hızlıca kontrol et
+    const int threads = ResolveDecodeThreads(maxThreads);
+    WebPDecoderConfig cfg;
+    if (!WebPInitDecoderConfig(&cfg) || WebPGetFeatures(data.data(), data.size(), &cfg.input) != VP8_STATUS_OK)
+        return false;
+    if (!cfg.input.has_animation)
+    {
+        out.width  = static_cast<UINT>(cfg.input.width);
+        out.height = static_cast<UINT>(cfg.input.height);
+        out.pixels.resize(static_cast<size_t>(out.width) * out.height * 4);
+        cfg.options.use_threads       = threads > 1;
+        cfg.output.colorspace         = MODE_BGRA;
+        cfg.output.is_external_memory = 1;
+        cfg.output.u.RGBA = { out.pixels.data(), static_cast<int>(out.width * 4), out.pixels.size() };
+        if (WebPDecode(data.data(), data.size(), &cfg) != VP8_STATUS_OK) { out.pixels.clear(); return false; }
+        out.iccProfileName = FinishPixels(out.pixels, out.width, out.height, webpIccData, false, threads);
+        return true;
+    }
+
     WebPData webpData = { data.data(), data.size() };
     WebPAnimDecoderOptions opts;
     WebPAnimDecoderOptionsInit(&opts);
@@ -1072,25 +1193,6 @@ static bool DecodeWebP(const std::wstring& path, DecodeOutput& out)
     {
         WebPAnimDecoderDelete(dec);
         return false;
-    }
-
-    if (info.frame_count <= 1)
-    {
-        // Statik WebP: hızlı yol
-        WebPAnimDecoderDelete(dec);
-        int w = 0, h = 0;
-        uint8_t* decoded = WebPDecodeBGRA(data.data(), data.size(), &w, &h);
-        if (!decoded) return false;
-        out.width  = static_cast<UINT>(w);
-        out.height = static_cast<UINT>(h);
-        out.pixels.assign(decoded, decoded + static_cast<size_t>(w) * h * 4);
-        WebPFree(decoded);
-        if (!webpIccData.empty())
-            out.iccProfileName = ApplyIccProfile(
-                out.pixels.data(), out.width, out.height,
-                webpIccData.data(), webpIccData.size());
-        PremultiplyBGRA(out.pixels.data(), out.width, out.height);
-        return true;
     }
 
     // Animated WebP: tüm frame'leri decode et
@@ -1125,7 +1227,12 @@ static bool DecodeWebP(const std::wstring& path, DecodeOutput& out)
     out.width  = info.canvas_width;
     out.height = info.canvas_height;
     out.format = L"WebP";
-    return !out.frames.empty();
+    if (out.frames.size() == 1)
+    {
+        out.pixels = std::move(out.frames[0].pixels);
+        out.frames.clear();
+    }
+    return !out.pixels.empty() || !out.frames.empty();
 }
 
 // ─── HEIF/HEIC decoder ───────────────────────────────────────────────────────
@@ -1231,10 +1338,7 @@ static bool DecodeHEIFWithWIC(const std::wstring& path, DecodeOutput& out, int m
         out.gpsLonDecimal  = metaOnly.gpsLonDecimal;
         out.iccProfileName = metaOnly.iccProfileName;
     }
-    if (!icc.empty())
-        ApplyIccProfile(out.pixels.data(), out.width, out.height, icc.data(), icc.size(),
-                        ResolveDecodeThreads(maxThreads));
-    PremultiplyBGRA(out.pixels.data(), out.width, out.height);
+    FinishPixels(out.pixels, out.width, out.height, icc, false, ResolveDecodeThreads(maxThreads));
     return true;
 }
 
@@ -1255,11 +1359,9 @@ static bool DecodeHEIFWithLibheif(const std::wstring& path, DecodeOutput& out, i
 
     heif_context* ctx = heif_context_alloc();
 
-    {
-        const int nThreads = ResolveDecodeThreads(maxThreads);
-        // Worker threads don't inherit the caller's low priority; 0 keeps tiles on this thread.
-        heif_context_set_max_decoding_threads(ctx, nThreads == 1 ? 0 : nThreads);
-    }
+    const int nThreads = ResolveDecodeThreads(maxThreads);
+    // Worker threads don't inherit the caller's low priority; 0 keeps tiles on this thread.
+    heif_context_set_max_decoding_threads(ctx, nThreads == 1 ? 0 : nThreads);
 
     // Bellek üzerinden oku (Windows yolu dönüşümü gerekmez)
     heif_error err = heif_context_read_from_memory_without_copy(
@@ -1337,30 +1439,19 @@ static bool DecodeHEIFWithLibheif(const std::wstring& path, DecodeOutput& out, i
     out.pixels.resize(static_cast<size_t>(w) * h * 4);
 
     // Stride farklıysa satır satır kopyala
-    for (int row = 0; row < h; row++)
-        memcpy(out.pixels.data() + static_cast<size_t>(row) * w * 4,
-               src              + static_cast<size_t>(row) * stride,
-               static_cast<size_t>(w) * 4);
+    ForBands(out.height, nThreads, [&](UINT y0, UINT y1)
+    {
+        for (UINT row = y0; row < y1; ++row)
+            memcpy(out.pixels.data() + static_cast<size_t>(row) * w * 4,
+                   src              + static_cast<size_t>(row) * stride,
+                   static_cast<size_t>(w) * 4);
+    });
 
     heif_image_release(img);
     heif_image_handle_release(handle);
     heif_context_free(ctx);
 
-    // libheif RGBA döner — BGRA + premultiply
-    if (!heifIccData.empty())
-    {
-        // ICC straight alpha'ya uygulanmalı; önce swap, sonra ICC, sonra premultiply
-        SwapRB(out.pixels.data(), out.width, out.height);
-        out.iccProfileName = ApplyIccProfile(
-            out.pixels.data(), out.width, out.height,
-            heifIccData.data(), heifIccData.size(), ResolveDecodeThreads(maxThreads));
-        PremultiplyBGRA(out.pixels.data(), out.width, out.height);
-    }
-    else
-    {
-        // ICC yok: tek geçişte RGBA→BGRA + premultiply (daha az bellek bandwith)
-        SwapRBAndPremultiply(out.pixels.data(), out.width, out.height);
-    }
+    out.iccProfileName = FinishPixels(out.pixels, out.width, out.height, heifIccData, true, nThreads);
     out.format = L"HEIC";
     return true;
 }
@@ -1632,18 +1723,7 @@ static bool DecodeJXL(const std::wstring& path, DecodeOutput& out, int maxThread
     if (!isAnimated)
     {
         // Statik JXL: RGBA → BGRA + premultiply
-        if (!jxlIccData.empty())
-        {
-            SwapRB(out.pixels.data(), out.width, out.height);
-            out.iccProfileName = ApplyIccProfile(
-                out.pixels.data(), out.width, out.height,
-                jxlIccData.data(), jxlIccData.size());
-            PremultiplyBGRA(out.pixels.data(), out.width, out.height);
-        }
-        else
-        {
-            SwapRBAndPremultiply(out.pixels.data(), out.width, out.height);
-        }
+        out.iccProfileName = FinishPixels(out.pixels, out.width, out.height, jxlIccData, true, nJxlThreads);
     }
     return true;
 }
@@ -1808,20 +1888,14 @@ static bool AvifFrameToPixels(avifDecoder* decoder, std::vector<uint8_t>& outPix
     avifRGBImageSetDefaults(&rgb, img);
     rgb.format = AVIF_RGB_FORMAT_BGRA;
     rgb.depth  = 8;  // the default is the file's own depth
-    avifRGBImageAllocatePixels(&rgb);
+    rgb.maxThreads = decoder->maxThreads;
+    outW = rgb.width;
+    outH = rgb.height;
+    outPixels.resize(static_cast<size_t>(outW) * outH * 4);
+    rgb.pixels   = outPixels.data();
+    rgb.rowBytes = outW * 4;
 
-    bool ok = (avifImageYUVToRGB(img, &rgb) == AVIF_RESULT_OK);
-    if (ok)
-    {
-        outW = rgb.width;
-        outH = rgb.height;
-        outPixels.resize(static_cast<size_t>(outW) * outH * 4);
-        for (UINT row = 0; row < outH; row++)
-            memcpy(outPixels.data() + static_cast<size_t>(row) * outW * 4,
-                   rgb.pixels       + static_cast<size_t>(row) * rgb.rowBytes,
-                   static_cast<size_t>(outW) * 4);
-    }
-    avifRGBImageFreePixels(&rgb);
+    const bool ok = (avifImageYUVToRGB(img, &rgb) == AVIF_RESULT_OK);
     if (ok) ApplyAvifTransforms(img, outPixels, outW, outH);
     return ok;
 }
@@ -1935,14 +2009,11 @@ static bool DecodeAVIF(const std::wstring& path, DecodeOutput& out, int maxThrea
         // Statik AVIF
         bool ok = (avifDecoderNextImage(decoder) == AVIF_RESULT_OK);
         if (ok) ok = AvifFrameToPixels(decoder, out.pixels, out.width, out.height);
+        const int threads = decoder->maxThreads;
         avifDecoderDestroy(decoder);
 
         if (!ok) { out.pixels.clear(); return false; }
-        if (!avifIccData.empty())
-            out.iccProfileName = ApplyIccProfile(
-                out.pixels.data(), out.width, out.height,
-                avifIccData.data(), avifIccData.size());
-        PremultiplyBGRA(out.pixels.data(), out.width, out.height);
+        out.iccProfileName = FinishPixels(out.pixels, out.width, out.height, avifIccData, false, threads);
         return true;
     }
 }
@@ -2280,7 +2351,7 @@ bool DecodeImage(const std::wstring& path, DecodeOutput& out, int maxThreads)
 
     bool ok;
     if (ext == L"WEBP")
-        ok = DecodeWebP(path, out);
+        ok = DecodeWebP(path, out, maxThreads);
     else if (ext == L"HEIC" || ext == L"HEIF")
         ok = DecodeHEIF(path, out, maxThreads);
     else if (ext == L"JXL")
@@ -2299,6 +2370,59 @@ bool DecodeImage(const std::wstring& path, DecodeOutput& out, int maxThreads)
 // WIC pipeline: Decoder → FormatConverter(BGRA) → BitmapScaler(Fant) → CopyPixels
 // Metadata atlanır (WICDecodeMetadataCacheOnDemand), büyük buffer tahsis edilmez.
 // JPEG, PNG, BMP, TIFF, GIF, ICO için kullanılır.
+// libwebp shrinks while it decodes, so the full-size picture is never built. Animations show their first frame.
+static bool DecodeWebPThumb(const std::wstring& path, UINT targetH,
+                            std::vector<uint8_t>& pixels, UINT& width, UINT& height)
+{
+    const auto data = ReadFileBytes(path);
+    WebPDecoderConfig cfg;
+    if (data.empty() || !WebPInitDecoderConfig(&cfg)
+        || WebPGetFeatures(data.data(), data.size(), &cfg.input) != VP8_STATUS_OK)
+        return false;
+
+    const WebPData whole = { data.data(), data.size() };
+    WebPDemuxer* dmx = WebPDemux(&whole);
+    if (!dmx) return false;
+    std::vector<uint8_t> icc;
+    WebPChunkIterator chunk;
+    if (WebPDemuxGetChunk(dmx, "ICCP", 1, &chunk))
+    {
+        icc.assign(chunk.chunk.bytes, chunk.chunk.bytes + chunk.chunk.size);
+        WebPDemuxReleaseChunkIterator(&chunk);
+    }
+    WebPData     picture = whole;
+    WebPIterator first;
+    bool         ok = true;
+    if (cfg.input.has_animation)
+    {
+        ok = WebPDemuxGetFrame(dmx, 1, &first) != 0;
+        if (ok)
+        {
+            ok = first.complete && first.width == cfg.input.width && first.height == cfg.input.height;
+            picture = first.fragment;
+            WebPDemuxReleaseIterator(&first);
+        }
+    }
+    if (ok)
+    {
+        const UINT srcW = static_cast<UINT>(cfg.input.width), srcH = static_cast<UINT>(cfg.input.height);
+        height = (std::min)(targetH, srcH);
+        width  = (std::max)(1u, static_cast<UINT>(static_cast<uint64_t>(srcW) * height / srcH));
+        pixels.resize(static_cast<size_t>(width) * height * 4);
+        cfg.options.use_scaling       = 1;
+        cfg.options.scaled_width      = static_cast<int>(width);
+        cfg.options.scaled_height     = static_cast<int>(height);
+        cfg.output.colorspace         = MODE_BGRA;
+        cfg.output.is_external_memory = 1;
+        cfg.output.u.RGBA = { pixels.data(), static_cast<int>(width * 4), pixels.size() };
+        ok = WebPDecode(picture.bytes, picture.size, &cfg) == VP8_STATUS_OK;
+    }
+    WebPDemuxDelete(dmx);
+    if (!ok) { pixels.clear(); return false; }
+    FinishPixels(pixels, width, height, icc, false, 1);
+    return true;
+}
+
 static bool DecodeThumbWithWIC(const std::wstring& path, UINT targetH,
                                 std::vector<uint8_t>& pixelsOut,
                                 UINT& widthOut, UINT& heightOut)
@@ -2315,6 +2439,8 @@ static bool DecodeThumbWithWIC(const std::wstring& path, UINT targetH,
         &decoder);
     if (FAILED(hr)) { wic->Release(); return false; }
 
+    GUID container{};
+    decoder->GetContainerFormat(&container);
     IWICBitmapFrameDecode* frame = nullptr;
     hr = decoder->GetFrame(0, &frame);
     decoder->Release();
@@ -2338,25 +2464,32 @@ static bool DecodeThumbWithWIC(const std::wstring& path, UINT targetH,
     std::wstring profileName;
     const std::vector<BYTE> icc = WicReadIccProfile(wic, frame, profileName);
 
+    const WICBitmapTransformOptions transform = ExifOrientationToTransform(orientation);
+    const bool sideways = orientation >= 5 && orientation <= 8;
+    const UINT shownW = sideways ? srcH : srcW, shownH = sideways ? srcW : srcH;
+
+    // En-boy oranını koru, hedef yüksekliğe ölçekle
+    const UINT dstH = (std::min)(shownH, targetH);
+    const UINT dstW = (std::max)(1u, static_cast<UINT>(static_cast<uint64_t>(shownW) * dstH / shownH));
+
+    std::vector<uint8_t> shrunk;
+    UINT                 shrunkW = 0, shrunkH = 0;
+    IWICBitmap*          decoded = nullptr;
+    if (container == GUID_ContainerFormatJpeg
+        && DecodeJpegPixels(ReadFileBytes(path), sideways ? dstH : dstW, sideways ? dstW : dstH, shrunk, shrunkW, shrunkH))
+        wic->CreateBitmapFromMemory(shrunkW, shrunkH, GUID_WICPixelFormat32bppBGRA, shrunkW * 4,
+                                    static_cast<UINT>(shrunk.size()), shrunk.data(), &decoded);
+
     // Format dönüştürücü: 32bpp BGRA düz alfa
     IWICFormatConverter* converter = nullptr;
     hr = wic->CreateFormatConverter(&converter);
-    if (FAILED(hr)) { frame->Release(); wic->Release(); return false; }
-
-    hr = converter->Initialize(frame, GUID_WICPixelFormat32bppBGRA,
-                               WICBitmapDitherTypeNone, nullptr, 0.0f,
-                               WICBitmapPaletteTypeMedianCut);
+    if (SUCCEEDED(hr))
+        hr = converter->Initialize(decoded ? static_cast<IWICBitmapSource*>(decoded) : frame,
+                                   GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0.0f,
+                                   WICBitmapPaletteTypeMedianCut);
     frame->Release();
-    if (FAILED(hr)) { converter->Release(); wic->Release(); return false; }
-
-    const WICBitmapTransformOptions transform = ExifOrientationToTransform(orientation);
-    const bool sideways = orientation >= 5 && orientation <= 8;
-    if (sideways) std::swap(srcW, srcH);
-
-    // En-boy oranını koru, hedef yüksekliğe ölçekle
-    UINT dstH = (srcH < targetH) ? srcH : targetH;
-    UINT dstW = srcW * dstH / srcH;
-    if (dstW < 1) dstW = 1;
+    if (decoded) decoded->Release();
+    if (FAILED(hr)) { if (converter) converter->Release(); wic->Release(); return false; }
 
     // WIC scaler: Fant interpolation, doğrudan hedef boyuta
     // (lazy pull model — tam çözünürlük buffer tahsis edilmez)
@@ -2429,7 +2562,8 @@ bool DecodeImageForThumbnail(const std::wstring& path, UINT targetH,
             std::wstring ext = path.substr(dot);
             for (auto& c : ext) c = static_cast<wchar_t>(towlower(c));
             skipWic = (ext == L".heic" || ext == L".heif");
-            // Windows may have codecs for these two, but they always decode and convert the whole picture
+            // Windows may have codecs for these, but they always decode and convert the whole picture
+            if (ext == L".webp" && DecodeWebPThumb(path, targetH, pixelsOut, widthOut, heightOut)) return true;
             if (ext == L".jxl" && DecodeJxlThumb(path, targetH, pixelsOut, widthOut, heightOut)) return true;
             if (ext == L".avif" && DecodeAvifThumb(path, targetH, pixelsOut, widthOut, heightOut)) return true;
         }

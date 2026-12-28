@@ -1,15 +1,19 @@
-// The WIC half of ImageDecoder.cpp, sliced out of the real source; third-party codecs are not linked.
+// The WIC and JPEG half of ImageDecoder.cpp, sliced out of the real source; of the third-party codecs only libjpeg is linked.
 #include <windows.h>
 #include <wincodec.h>
 #include <wincodecsdk.h>
 #include <algorithm>
 #include <cmath>
+#include <csetjmp>
+#include <cstdio>
+#include <functional>
 #include <thread>
 #include "check.h"
 #include "ImageDecoder.h"
 #include <webp/demux.h>
 #include <libheif/heif.h>
 #include <avif/avif.h>
+#include <jpeglib.h>
 
 static size_t g_iccBytes = 0;
 static std::wstring ApplyIccProfile(uint8_t*, UINT, UINT, const uint8_t*, size_t n, int = 1) { g_iccBytes = n; return {}; }
@@ -17,7 +21,7 @@ static std::wstring IccProfileName(const uint8_t*, size_t) { return L"profile"; 
 static size_t g_exifBytes = 0;
 static void ParseRawExif(const uint8_t*, size_t n, DecodeOutput&) { g_exifBytes = n; }
 static std::vector<uint8_t> BrotliInflate(const uint8_t*, size_t) { return {}; }
-static bool DecodeWebP(const std::wstring&, DecodeOutput&) { return false; }
+static bool DecodeWebP(const std::wstring&, DecodeOutput&, int) { return false; }
 static bool DecodeHEIF(const std::wstring&, DecodeOutput&, int) { return false; }
 static bool DecodeJXL(const std::wstring&, DecodeOutput&, int) { return false; }
 static bool DecodeAVIF(const std::wstring&, DecodeOutput&, int) { return false; }
@@ -122,6 +126,47 @@ static void CheckOrientations(std::initializer_list<int> list)
 }
 TEST("EXIF orientations 1-4, 6 and 8 come out upright") { CheckOrientations({ 1, 2, 3, 4, 6, 8 }); }
 TEST("EXIF orientations 5 and 7 come out upright") { CheckOrientations({ 5, 7 }); }
+TEST("a JPEG of any size comes out upright for every orientation, as Windows decodes it")
+{
+    // four flat quarters: 40 80 / 120 200
+    const UINT w = 83, h = 151;
+    std::vector<uint8_t> grey;
+    for (UINT y = 0; y < h; ++y) for (UINT x = 0; x < w; ++x) grey.push_back(y < h / 2 ? (x < w / 2 ? 40 : 80) : (x < w / 2 ? 120 : 200));
+    const std::vector<std::vector<int>> want = {
+        { 40,80, 120,200 }, { 80,40, 200,120 }, { 200,120, 80,40 }, { 120,200, 40,80 },
+        { 40,120, 80,200 }, { 120,40, 200,80 }, { 200,80, 120,40 }, { 80,200, 40,120 } };
+    auto d = NewTempDir();
+    for (int o = 1; o <= 8; ++o)
+    {
+        auto p = d + L"\\o" + std::to_wstring(o) + L".jpg";
+        WriteImage(p, GUID_ContainerFormatJpeg, w, h, { grey }, o);
+        DecodeOutput out;
+        CHECK(DecodeImage(p, out, 0));
+        CHECK(out.width == (o >= 5 ? h : w) && out.height == (o >= 5 ? w : h));
+        for (int q = 0; q < 4; ++q)
+        {
+            const size_t x = q % 2 ? out.width - 5 : 4, y = q / 2 ? out.height - 5 : 4;
+            CHECK(abs(out.pixels[(y * out.width + x) * 4] - want[o - 1][q]) <= 3);
+            CHECK(out.pixels[(y * out.width + x) * 4 + 3] == 255);
+        }
+    }
+}
+TEST("a JPEG with damaged data is left to Windows, a sound one is not")
+{
+    auto d = NewTempDir();
+    std::vector<uint8_t> grey(200 * 200);
+    for (size_t i = 0; i < grey.size(); ++i) grey[i] = uint8_t(i * 7);
+    WriteImage(d + L"\\a.jpg", GUID_ContainerFormatJpeg, 200, 200, { grey });
+    auto file = ReadFileBytes(d + L"\\a.jpg");
+    std::vector<uint8_t> px;
+    UINT w = 0, h = 0;
+    CHECK(DecodeJpegPixels(file, 0, 0, px, w, h) && w == 200 && h == 200);
+    CHECK(DecodeJpegPixels(file, 20, 20, px, w, h) && w == 50 && h == 50 && px.size() == 50 * 50 * 4);
+    file.resize(file.size() / 2);
+    CHECK(!DecodeJpegPixels(file, 0, 0, px, w, h) && px.empty());
+    file.resize(3);
+    CHECK(!DecodeJpegPixels(file, 0, 0, px, w, h));
+}
 TEST("a JPEG's embedded color profile is read and applied")
 {
     auto d = NewTempDir();

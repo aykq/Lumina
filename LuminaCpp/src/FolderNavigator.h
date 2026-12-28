@@ -11,7 +11,7 @@ public:
     explicit FolderNavigator(const std::wstring& openedPath);
 
     static bool         IsSupported(const std::wstring& path);
-    static std::wstring DialogPattern();  // "*.jpg;*.jpeg;..."
+    static std::wstring DialogPattern();
     static std::wstring FirstPhotoIn(const std::wstring& dir);  // empty when there is none
 
     bool                empty()     const { return m_files.empty(); }

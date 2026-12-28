@@ -24,7 +24,7 @@ namespace fake {
     FILEOP_FLAGS lastDeleteFlags = 0;
     bool deleteFails = false;
     std::map<std::wstring, DWORD> registry;
-    std::wstring dialogAnswer;
+    std::wstring dialogAnswer, suggested;
     DWORD dialogFilter = 0;
     int messageBoxAnswer = IDNO, messageBoxes = 0;
     bool ctrl = false, shift = false;
@@ -50,6 +50,7 @@ namespace fake {
     void (*duringDialog)() = nullptr;
     BOOL SaveDialog(OPENFILENAMEW* ofn)
     {
+        suggested = ofn->lpstrFile;
         if (duringDialog) duringDialog();
         if (dialogAnswer.empty()) return FALSE;
         wcsncpy_s(ofn->lpstrFile, ofn->nMaxFile, dialogAnswer.c_str(), _TRUNCATE);
@@ -466,15 +467,15 @@ TEST("Convert keeps a matching extension, fixes a wrong one, confirms overwrite"
     for (auto& f : kConvertFormats) if (std::wstring(f.format) == L"JPEG") jpeg = &f;
     REQUIRE(jpeg);
     fake::dialogAnswer = d + L"\\x.JPEG";
-    CHECK(ShowConvertSaveDialog(nullptr, d + L"\\a.png", *jpeg) == d + L"\\x.JPEG");
+    CHECK(ShowConvertSaveDialog(nullptr, d + L"\\a.png", *jpeg, L" (copy)") == d + L"\\x.JPEG");
     fake::dialogAnswer = d + L"\\x";
-    CHECK(ShowConvertSaveDialog(nullptr, d + L"\\a.png", *jpeg) == d + L"\\x.jpg");
+    CHECK(ShowConvertSaveDialog(nullptr, d + L"\\a.png", *jpeg, L" (copy)") == d + L"\\x.jpg");
     WriteText(d + L"\\x.jpg");
     fake::dialogAnswer = d + L"\\x.png";
     fake::messageBoxAnswer = IDNO;
-    CHECK(ShowConvertSaveDialog(nullptr, d + L"\\a.png", *jpeg).empty());
+    CHECK(ShowConvertSaveDialog(nullptr, d + L"\\a.png", *jpeg, L" (copy)").empty());
     fake::messageBoxAnswer = IDYES;
-    CHECK(ShowConvertSaveDialog(nullptr, d + L"\\a.png", *jpeg) == d + L"\\x.jpg");
+    CHECK(ShowConvertSaveDialog(nullptr, d + L"\\a.png", *jpeg, L" (copy)") == d + L"\\x.jpg");
 }
 TEST("Convert writes a copy and leaves the open file and its edit alone")
 {
@@ -1042,6 +1043,20 @@ TEST("Convert can shrink the copy, never enlarges, and a shrunk JPEG is not repa
     REQUIRE(convert(1));
     CHECK(g_saves.back().w == 2000 && g_saves.back().h == 1000 && g_saveOpts.losslessJpeg);
     CHECK(g_edit.width == 2000);
+    CHECK(fake::suggested == L"a.jxl");
+    fake::dialogAnswer.clear();
+    auto suggested = [&](int format, int size) {
+        DoOpenConvertDialog(nullptr);
+        SelectConvertFormat(format);
+        g_viewState.convertSize = size;
+        Key(VK_RETURN);
+        CloseConvertDialog(nullptr);
+        return fake::suggested;
+    };
+    CHECK(suggested(0, 3) == L"a (1920).jpg");
+    CHECK(suggested(0, 0) == L"a (copy).jpg");
+    CHECK(suggested(0, 1) == L"a (copy).jpg");
+    CHECK(suggested(1, 3) == L"a.png");
     fake::registry.clear();
 }
 static std::wstring StartBatch(std::initializer_list<const wchar_t*> files)
@@ -1057,10 +1072,15 @@ static std::wstring StartBatch(std::initializer_list<const wchar_t*> files)
 }
 TEST("a whole folder of JPEGs becomes JXL copies, existing ones and failures are counted")
 {
-    auto d = StartBatch({ L"a.jpg", L"A.jpeg", L"bad.jpg", L"c.JPG", L"n.png" });
-    CHECK(g_viewState.convertFolderJpegs == 4);
+    auto d = StartBatch({ L"a.jpg", L"A.jpeg", L"bad.jpg", L"c.JPG", L"e.jpg", L"n.png" });
+    CHECK(g_viewState.convertFolderJpegs == 5);
     CreateDirectoryW((d + L"\\JXL").c_str(), nullptr);
     WriteText(d + L"\\JXL\\c.jxl", "keep");
+    CopyFileTimes(d + L"\\c.JPG", d + L"\\JXL\\c.jxl");
+    WriteText(d + L"\\JXL\\e.jxl", "stale");
+    CopyFileTimes(d + L"\\c.JPG", d + L"\\JXL\\e.jxl");
+    Sleep(20);
+    WriteText(d + L"\\e.jpg", "edited later");
     WriteText(d + L"\\a.jpg", "aaaa");
     const FILETIME old = { 1u << 30, 30000000 };
     HANDLE hf = CreateFileW((d + L"\\a.jpg").c_str(), FILE_WRITE_ATTRIBUTES, 0, nullptr, OPEN_EXISTING, 0, nullptr);
@@ -1069,16 +1089,17 @@ TEST("a whole folder of JPEGs becomes JXL copies, existing ones and failures are
     g_blockSave = true;
     Key(VK_RETURN);
     CHECK(g_batchRunning && !g_viewState.showConvertDialog && fake::title.find(L"Converting") == std::wstring::npos);
-    CHECK(g_viewState.toastText == L"Converting 1 of 4 (Esc to stop)");
+    CHECK(g_viewState.toastText == L"Converting 1 of 5 (Esc to stop)");
     g_blockSave = false;
     REQUIRE(Pump(WM_SAVE_DONE));
     CHECK(!g_batchRunning && !g_isSaving);
     CHECK(g_batchSources.size() == 3);
     CHECK(Exists(d + L"\\JXL\\a.jxl") && ReadAll(d + L"\\JXL\\c.jxl") == "keep" && !Exists(d + L"\\JXL\\bad.jxl"));
     CHECK(Exists(d + L"\\JXL\\a.jpg.jxl"));
+    CHECK(ReadAll(d + L"\\JXL\\e.jxl") == "stale");
     CHECK(ReadAll(d + L"\\a.jpg") == "aaaa" && Exists(d + L"\\A.jpeg") && Exists(d + L"\\c.JPG"));
     CHECK(g_viewState.toastText.starts_with(L"2 photos saved in the JXL folder"));
-    CHECK(g_viewState.toastText.ends_with(L"1 already there · 1 could not be converted"));
+    CHECK(g_viewState.toastText.ends_with(L"1 already there · 1 skipped, a different JXL has that name · 1 could not be converted"));
     WIN32_FILE_ATTRIBUTE_DATA s{}, t{};
     GetFileAttributesExW((d + L"\\a.jpg").c_str(), GetFileExInfoStandard, &s);
     GetFileAttributesExW((d + L"\\JXL\\a.jpg.jxl").c_str(), GetFileExInfoStandard, &t);

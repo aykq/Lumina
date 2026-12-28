@@ -119,7 +119,7 @@ enum class LocationConsent { NotAsked = 0, Enabled = 1, Disabled = 2 };
 
 // Görüntünün ekrandaki dönüşüm durumu.
 // WndProc fare/klavye olaylarında günceller; Renderer sadece okur.
-// Longest side in pixels; 0 keeps the photo's own size
+// Longest side in pixels, 0 = original
 inline constexpr int kConvertSizes[] = { 0, 3840, 2560, 1920, 1280 };
 inline constexpr int kConvertSizeCount = static_cast<int>(std::size(kConvertSizes));
 
@@ -192,7 +192,7 @@ struct ViewState
     bool  convertHasAlpha      = false;
     JpegRepack convertRepack       = JpegRepack::None;  // what the open file allows
     bool       convertLosslessJpeg = true;
-    int   convertSize          = 0;      // index into kConvertSizes
+    int   convertSize          = 0;
     int   convertFolderJpegs   = 0;
     bool  convertWholeFolder   = false;
     int   convertSrcW          = 0;
@@ -203,7 +203,7 @@ struct ViewState
 
     std::wstring toastText;               // short message above the strip; empty = none
     float        toastAlpha    = 0.0f;
-    bool         controlsHidden = false;  // full screen with the mouse resting: only the photo is drawn
+    bool         controlsHidden = false;
 
     // Save bar buton durumları (0=yok, 1=Kaydet, 2=Kaydetme, 3=Ayrı Kaydet)
     int   saveBarHover         = 0;

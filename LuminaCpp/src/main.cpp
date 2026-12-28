@@ -142,7 +142,7 @@ static bool g_closeAfterSave = false;
 
 struct BatchTotals
 {
-    int     saved = 0, existing = 0, failed = 0;
+    int     saved = 0, existing = 0, conflicts = 0, failed = 0;
     bool    stopped = false;
     int64_t bytesBefore = 0, bytesAfter = 0;
 };
@@ -723,7 +723,6 @@ public:
     }
 };
 
-// Full screen starts without the strip and panel; what the window had comes back afterwards
 struct FullScreen
 {
     bool            active    = false;
@@ -2198,7 +2197,6 @@ static void DoApplyRotateFree(HWND hwnd)
 
 // ─── Piksel boyutlandırma ─────────────────────────────────────────────────────
 
-// Each output pixel averages everything it covers, so large reductions stay smooth; enlarging is bilinear
 static void ResizePixels(std::vector<uint8_t>& pixels, UINT& w, UINT& h, UINT newW, UINT newH)
 {
     if (newW == 0 || newH == 0 || (newW == w && newH == h)) return;
@@ -2619,7 +2617,7 @@ static bool ExtMatchesConvertFormat(const std::wstring& ext, const ConvertFormat
 }
 
 static std::wstring ShowConvertSaveDialog(HWND hwnd, const std::wstring& srcPath,
-                                           const ConvertFormatInfo& fi)
+                                           const ConvertFormatInfo& fi, const std::wstring& sameNameSuffix)
 {
     const auto slash = srcPath.find_last_of(L"\\/");
     const std::wstring dir  = (slash != std::wstring::npos) ? srcPath.substr(0, slash) : L"";
@@ -2627,8 +2625,10 @@ static std::wstring ShowConvertSaveDialog(HWND hwnd, const std::wstring& srcPath
     const auto dot = name.rfind(L'.');
     const std::wstring stem = (dot != std::wstring::npos) ? name.substr(0, dot) : name;
 
+    // Suggesting the source's own name would put one Yes between the user and a lost original
+    const bool sameName = dot != std::wstring::npos && ExtMatchesConvertFormat(name.substr(dot + 1), fi);
     wchar_t buf[MAX_PATH] = {};
-    wcsncpy_s(buf, (stem + L'.' + fi.ext).c_str(), MAX_PATH - 1);
+    wcsncpy_s(buf, (stem + (sameName ? sameNameSuffix : L"") + L'.' + fi.ext).c_str(), MAX_PATH - 1);
 
     std::wstring filter = fi.label;
     filter.push_back(L'\0');
@@ -2673,7 +2673,6 @@ static bool IsJpegPath(const std::wstring& path)
 
 struct BatchItem { std::wstring source, target; };
 
-// a.jpg becomes a.jxl; if a.jpeg is there too it becomes a.jpeg.jxl, the same on every run
 static std::vector<BatchItem> PlanJpegBatch(const std::vector<std::wstring>& files, const std::wstring& outDir)
 {
     std::vector<BatchItem> plan;
@@ -2697,6 +2696,14 @@ static int64_t FileSizeOf(const std::wstring& path)
     return (static_cast<int64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
 }
 
+static bool SameWriteTime(const std::wstring& a, const std::wstring& b)
+{
+    WIN32_FILE_ATTRIBUTE_DATA fa{}, fb{};
+    return GetFileAttributesExW(a.c_str(), GetFileExInfoStandard, &fa)
+        && GetFileAttributesExW(b.c_str(), GetFileExInfoStandard, &fb)
+        && CompareFileTime(&fa.ftLastWriteTime, &fb.ftLastWriteTime) == 0;
+}
+
 static void CopyFileTimes(const std::wstring& from, const std::wstring& to)
 {
     WIN32_FILE_ATTRIBUTE_DATA fad{};
@@ -2718,6 +2725,7 @@ static std::wstring BatchSummary(const BatchTotals& t)
     }
     else s += L"Nothing converted";
     if (t.existing) s += L" · " + std::to_wstring(t.existing) + L" already there";
+    if (t.conflicts) s += L" · " + std::to_wstring(t.conflicts) + L" skipped, a different JXL has that name";
     if (t.failed)   s += L" · " + std::to_wstring(t.failed) + L" could not be converted";
     return s;
 }
@@ -2751,7 +2759,9 @@ static void ConvertFolder(HWND hwnd)
         {
             if (g_batchCancel.load()) { t.stopped = true; break; }
             const auto& [source, target] = plan[i];
-            if (GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES) ++t.existing;
+            // Our copies carry the source's time; users delete JPEGs on the strength of "already there"
+            if (GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES)
+                ++(SameWriteTime(source, target) ? t.existing : t.conflicts);
             else if (DetectJpegRepack(source) == JpegRepack::ToJxl
                      && SaveImage(target, L"JXL", nullptr, 0, 0, source, opts))
             {
@@ -2790,7 +2800,9 @@ static void DoConvertConfirmed(HWND hwnd)
     opts.losslessJpeg = CanRepackJpeg(g_viewState) && g_viewState.convertLosslessJpeg;
     const ConvertDims out = ConvertOutputSize(g_viewState);
 
-    const std::wstring target = ShowConvertSaveDialog(hwnd, srcPath, fi);
+    const bool shrinks = out.w != g_viewState.convertSrcW || out.h != g_viewState.convertSrcH;
+    const std::wstring suffix = shrinks ? L" (" + std::to_wstring(kConvertSizes[g_viewState.convertSize]) + L")" : L" (copy)";
+    const std::wstring target = ShowConvertSaveDialog(hwnd, srcPath, fi, suffix);
     if (target.empty()) return;
 
     SaveConvertSettings();
@@ -3307,7 +3319,6 @@ static void ToggleFullScreen(HWND hwnd)
     InvalidateRect(hwnd, nullptr, FALSE);
 }
 
-// Bottom-up 32-bit DIB; transparency becomes white because most apps ignore alpha in CF_DIB
 static std::vector<uint8_t> MakeDib(const std::vector<uint8_t>& bgraPreMul, UINT w, UINT h)
 {
     const size_t row = size_t(w) * 4;

@@ -1038,6 +1038,7 @@ void Renderer::Render(const ViewState& vs, const ImageInfo* info)
     DrawDeleteConfirmDialog(vs, info); // Modal dialog — en üst katman
     DrawResizeDialog(vs);              // Resize modal — en üst katman
     DrawConvertDialog(vs);
+    DrawShortcuts(vs);
     DrawRotateFreeDialog(vs);          // Serbest döndürme modal — en üst katman
     DrawCropDialog(vs);                // Kırpma modu — en üst katman
 
@@ -2048,6 +2049,81 @@ void Renderer::DrawToast(const ViewState& vs)
     }
     for (int i = 0; i < 4; ++i) brushes[i]->SetOpacity(saved[i]);
     layout->Release();
+}
+
+void Renderer::DrawShortcuts(const ViewState& vs)
+{
+    if (!vs.showShortcuts) return;
+    if (!m_panelBgBrush || !m_separatorBrush || !m_whiteBrush || !m_grayBrush
+     || !m_overlayBrush || !m_btnFormat || !m_labelFormat || !m_valueFormat) return;
+
+    struct Row { std::initializer_list<const wchar_t*> keys; const wchar_t* text; };
+    static const Row kRows[] = {
+        { { L"←", L"→" },             L"Previous / next photo" },
+        { { L"+", L"−" },             L"Zoom in / out" },
+        { { L"0" },                   L"Fit to window" },
+        { { L"F11" },                 L"Full screen" },
+        { { L"F" },                   L"Filmstrip" },
+        { { L"I" },                   L"Photo details" },
+        { { L"T" },                   L"12 / 24 hour time" },
+        { { L"Esc" },                 L"Close" },
+        { { L"Ctrl", L"O" },          L"Open a photo" },
+        { { L"Ctrl", L"C" },          L"Copy the photo" },
+        { { L"Ctrl", L"S" },          L"Save changes" },
+        { { L"Ctrl", L"Shift", L"S" }, L"Convert" },
+        { { L"Ctrl", L"←" },          L"Rotate left" },
+        { { L"Ctrl", L"→" },          L"Rotate right" },
+        { { L"Delete" },              L"Delete the photo" },
+        { { L"F1" },                  L"Show this list" },
+    };
+    constexpr int   kPerCol = static_cast<int>(std::size(kRows)) / 2;
+    constexpr float kDlgW = 620.0f, kPad = 24.0f, kTop = 60.0f, kRowH = 34.0f, kKeyH = 24.0f;
+    constexpr float kDlgH = kTop + kPerCol * kRowH + 14.0f;
+    static constexpr float kColX[]  = { kPad, 292.0f };
+    static constexpr float kTextX[] = { kPad + 74.0f, 292.0f + 150.0f };
+
+    const D2D1_SIZE_F sz = m_renderTarget->GetSize();
+    const bool layer = vs.dialogAlpha < 0.99f && m_dialogLayer;
+    if (layer)
+    {
+        D2D1_LAYER_PARAMETERS lp = D2D1::LayerParameters();
+        lp.opacity = vs.dialogAlpha;
+        m_renderTarget->PushLayer(lp, m_dialogLayer);
+    }
+    const float overlayOp = m_overlayBrush->GetOpacity();
+    m_overlayBrush->SetOpacity(0.72f);
+    m_renderTarget->FillRectangle(D2D1::RectF(0, 0, sz.width, sz.height), m_overlayBrush);
+    m_overlayBrush->SetOpacity(overlayOp);
+
+    const float scale = max(0.1f, min(1.0f, min((sz.width - 24.0f) / kDlgW, (sz.height - 24.0f) / kDlgH)));
+    m_renderTarget->SetTransform(D2D1::Matrix3x2F::Scale(scale, scale)
+        * D2D1::Matrix3x2F::Translation((sz.width - kDlgW * scale) * 0.5f, (sz.height - kDlgH * scale) * 0.5f));
+
+    const D2D1_ROUNDED_RECT box = { D2D1::RectF(0, 0, kDlgW, kDlgH), 12.0f, 12.0f };
+    m_renderTarget->FillRoundedRectangle(box, m_panelBgBrush);
+    m_renderTarget->DrawRoundedRectangle(box, m_separatorBrush, 1.0f);
+    m_renderTarget->DrawText(L"Keyboard shortcuts", 18, m_valueFormat, D2D1::RectF(kPad, 20.0f, kDlgW - kPad, 44.0f), m_whiteBrush);
+
+    for (int i = 0; i < kPerCol * 2; ++i)
+    {
+        const int   col = i / kPerCol;
+        const float y   = kTop + (i % kPerCol) * kRowH;
+        float x = kColX[col];
+        for (const wchar_t* key : kRows[i].keys)
+        {
+            const UINT32 len = static_cast<UINT32>(wcslen(key));
+            const float  w   = len == 1 ? kKeyH + 2.0f : 16.0f + len * 7.0f;
+            const D2D1_ROUNDED_RECT cap = { D2D1::RectF(x, y, x + w, y + kKeyH), 5.0f, 5.0f };
+            m_renderTarget->FillRoundedRectangle(cap, m_separatorBrush);
+            m_renderTarget->DrawText(key, len, m_btnFormat, cap.rect, m_whiteBrush);
+            x += w + 5.0f;
+        }
+        m_renderTarget->DrawText(kRows[i].text, static_cast<UINT32>(wcslen(kRows[i].text)), m_labelFormat,
+            D2D1::RectF(kTextX[col], y + 3.0f, col ? kDlgW - 8.0f : kColX[1], y + kRowH), m_grayBrush);
+    }
+
+    m_renderTarget->SetTransform(D2D1::Matrix3x2F::Identity());
+    if (layer) m_renderTarget->PopLayer();
 }
 
 void Renderer::DrawConvertDialog(const ViewState& vs)

@@ -88,11 +88,13 @@ Yükleyici Authenticode ile imzalanmamıştır. İlk çalıştırmada Windows De
 | `F11` | Tam ekran |
 | `Ctrl+O` | Fotoğraf aç |
 | `Ctrl+C` | Fotoğrafı kopyala |
+| `Ctrl+S` | Değişiklikleri kaydet |
 | `Ctrl+Shift+S` | Format dönüştür |
 | `+` / `-` / `0` | Yaklaştır / uzaklaştır / pencereye sığdır |
 | `I` | Bilgi / metadata panelini aç/kapat |
 | `F` | Filmstrip çubuğunu aç/kapat |
 | `T` | 12 sa / 24 sa saat formatını değiştir |
+| `F1` | Tüm kısayolları göster |
 | `Esc` | Tam ekrandan çık veya pencereyi kapat |
 | `Ctrl+W` | Pencereyi kapat |
 | Çift tıklama | 2,5× zoom / sığdır sıfırla |

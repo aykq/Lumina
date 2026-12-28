@@ -251,6 +251,7 @@ static std::wstring Open(const wchar_t* name, std::initializer_list<const wchar_
     g_closeAfterSave = false;
     g_batchRunning = g_batchCancel = false;
     g_batchSources.clear();
+    g_refusedUntilMs = 0;
     fake::duringDialog = nullptr;
     g_screen.clear();
     fake::recycled.clear();
@@ -865,6 +866,50 @@ TEST("Ctrl+C copies the photo on screen, unsaved edits included, C alone does no
     Key('C');
     CHECK(g_viewState.toastText == L"The photo could not be copied" && !g_viewState.toastDone);
 }
+TEST("Ctrl+S saves the edit over the photo and says so, with nothing to save it only says that")
+{
+    auto d = Open(L"b.jpg");
+    fake::ctrl = true;
+    Key('S');
+    CHECK(!g_isSaving && g_viewState.toastText == L"No changes to save");
+    fake::ctrl = false;
+    Key('S');
+    Key(VK_OEM_6);
+    Key('S');
+    CHECK(!g_isSaving && g_edit.isDirty);
+    fake::ctrl = true;
+    Key('S');
+    CHECK(g_viewState.toastText == L"Saving…");
+    REQUIRE(Pump(WM_SAVE_DONE));
+    REQUIRE(g_saves.size() == 1);
+    CHECK(g_saves[0].path == d + L"\\b.jpg" && !g_edit.isDirty);
+    CHECK(g_viewState.toastText == L"Changes saved" && g_viewState.toastDone);
+    Key(VK_RIGHT);
+    CHECK(g_edit.isDirty);
+    g_saveResult = false;
+    Key('S');
+    REQUIRE(Pump(WM_SAVE_DONE));
+    CHECK(g_edit.isDirty && g_viewState.toastText.empty() && g_viewState.noticeKind == 2);
+}
+TEST("F1 lists the shortcuts and holds the other keys until it is closed")
+{
+    Open(L"a.jpg");
+    Key(VK_F1);
+    CHECK(g_viewState.showShortcuts);
+    Key(VK_RIGHT); Key(VK_DELETE); On_WM_CHAR(nullptr, L'+');
+    CHECK(Shown() == 'a' && !g_viewState.showDeleteConfirmDialog && g_viewState.zoomTarget == 1.0f);
+    Key(VK_ESCAPE);
+    CHECK(!g_viewState.showShortcuts && fake::destroys == 0);
+    Key(VK_F1); Key(VK_F1);
+    CHECK(!g_viewState.showShortcuts);
+    Key(VK_F1);
+    On_WM_LBUTTONDOWN(nullptr, MAKELPARAM(3, 3));
+    On_WM_LBUTTONUP(nullptr, MAKELPARAM(3, 3));
+    CHECK(!g_viewState.showShortcuts && Shown() == 'a');
+    DoOpenConvertDialog(nullptr);
+    Key(VK_F1);
+    CHECK(!g_viewState.showShortcuts && g_viewState.showConvertDialog);
+}
 TEST("a message eases in, stays while browsing, fades out and starts over when repeated")
 {
     Open(L"a.jpg");
@@ -1155,6 +1200,29 @@ TEST("Esc stops a folder conversion after the current photo, closing the window 
     g_blockSave = false;
     REQUIRE(Pump(WM_SAVE_DONE));
     CHECK(g_batchSources.size() == 1 && fake::destroys == 1);
+    fake::registry.clear();
+}
+TEST("edits refused during a folder conversion say why, and progress does not cover that up")
+{
+    StartBatch({ L"a.jpg", L"b.jpg" });
+    g_blockSave = true;
+    Key(VK_RETURN);
+    Key(VK_OEM_6);
+    CHECK(!g_edit.isDirty && g_viewState.toastText.starts_with(L"Still converting the folder"));
+    On_WM_BATCH_PROGRESS(nullptr, 1, 2);
+    CHECK(g_viewState.toastText.starts_with(L"Still converting"));
+    g_refusedUntilMs = 0;
+    On_WM_BATCH_PROGRESS(nullptr, 1, 2);
+    CHECK(g_viewState.toastText.starts_with(L"Converting 2 of 2"));
+    Key(VK_DELETE);
+    CHECK(!g_viewState.showDeleteConfirmDialog && g_viewState.toastText.starts_with(L"Still converting"));
+    Key(VK_ESCAPE);
+    CHECK(g_viewState.toastText == L"Stopping…");
+    g_blockSave = false;
+    REQUIRE(Pump(WM_SAVE_DONE));
+    CHECK(g_viewState.toastText.starts_with(L"Stopped."));
+    Key(VK_OEM_6);
+    CHECK(g_edit.isDirty);
     fake::registry.clear();
 }
 TEST("the folder option is only offered for a lossless JPEG to JXL copy of several photos")

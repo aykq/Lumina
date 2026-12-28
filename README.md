@@ -87,11 +87,13 @@ The installer is not Authenticode-signed. Windows Defender SmartScreen may show 
 | `F11` | Full screen |
 | `Ctrl+O` | Open a photo |
 | `Ctrl+C` | Copy the photo |
+| `Ctrl+S` | Save changes |
 | `Ctrl+Shift+S` | Convert format |
 | `+` / `-` / `0` | Zoom in / zoom out / fit to window |
 | `I` | Toggle info / metadata panel |
 | `F` | Toggle filmstrip bar |
 | `T` | Toggle 12 h / 24 h time format |
+| `F1` | Show all shortcuts |
 | `Esc` | Leave full screen, or close the window |
 | `Ctrl+W` | Close window |
 | Double-click | 2.5× zoom / reset to fit |

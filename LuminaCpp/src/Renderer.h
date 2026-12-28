@@ -203,6 +203,8 @@ struct ViewState
     int   convertDlgPressedBtn = 0;
     bool  editBtnConvertPressed = false;
 
+    bool  showShortcuts        = false;  // F1
+
     std::wstring toastText;               // short message above the strip; empty = none
     float        toastAlpha    = 0.0f;
     float        toastAgeMs    = 0.0f;   // entrance animation, stops at Toast::EnterMs
@@ -449,6 +451,7 @@ private:
     // Yeniden boyutlandır dialogu
     void DrawResizeDialog(const ViewState& vs);
     void DrawConvertDialog(const ViewState& vs);
+    void DrawShortcuts(const ViewState& vs);
     void DrawToast(const ViewState& vs);
     // Serbest döndürme dialogu
     void DrawRotateFreeDialog(const ViewState& vs);

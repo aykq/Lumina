@@ -573,7 +573,10 @@ static void CacheDecodeResult(DecodeResult* result, uint64_t epoch)
 // result'ın sahipliğini almaz; çağıran silmekten sorumludur.
 static void ApplyDecodeResult(HWND hwnd, DecodeResult* result);  // ileriye bildirim
 
+static constexpr UINT kToastHoldMs = 2200;
 static bool IsModalOpen();
+static bool RefuseWhileSaving(HWND hwnd);
+static void ShowToast(HWND hwnd, std::wstring text, UINT holdMs, bool done = false);
 static void OpenDropped(HWND hwnd, const std::vector<std::wstring>& paths);
 
 static void UpdateWindowTitle(HWND hwnd, const std::wstring& filePath)
@@ -1500,7 +1503,7 @@ static void ResetViewState()
     g_viewState.locationConsent = keepConsent;
 }
 
-static constexpr wchar_t kEmptyHint[] = L"Drop a photo here or press Ctrl+O to open one";
+static constexpr wchar_t kEmptyHint[] = L"Drop a photo here or press Ctrl+O to open one\nF1 shows all shortcuts";
 
 static void ShowNothing(HWND hwnd)
 {
@@ -1872,7 +1875,7 @@ static void DoApplyEdit(HWND hwnd)
 static void DoRotateCW(HWND hwnd)
 {
     if (g_edit.pixels.empty() || g_viewState.editIsAnimated) return;
-    if (g_isSaving.load()) return;  // kayıt devam ederken döndürme engellenir
+    if (RefuseWhileSaving(hwnd)) return;
     RotatePixels90CW(g_edit.pixels, g_edit.width, g_edit.height);
     g_edit.isDirty         = true;
     if (!g_viewState.editDirty) { g_viewState.saveBarAlpha = 0.0f; QueryPerformanceCounter(&g_saveBarFadeLastTime); KillTimer(hwnd, kSaveBarFadeTimerID); SetTimer(hwnd, kSaveBarFadeTimerID, kAnimIntervalMs, nullptr); }
@@ -1887,7 +1890,7 @@ static void DoRotateCW(HWND hwnd)
 static void DoRotateCCW(HWND hwnd)
 {
     if (g_edit.pixels.empty() || g_viewState.editIsAnimated) return;
-    if (g_isSaving.load()) return;  // kayıt devam ederken döndürme engellenir
+    if (RefuseWhileSaving(hwnd)) return;
     RotatePixels90CCW(g_edit.pixels, g_edit.width, g_edit.height);
     g_edit.isDirty         = true;
     if (!g_viewState.editDirty) { g_viewState.saveBarAlpha = 0.0f; QueryPerformanceCounter(&g_saveBarFadeLastTime); KillTimer(hwnd, kSaveBarFadeTimerID); SetTimer(hwnd, kSaveBarFadeTimerID, kAnimIntervalMs, nullptr); }
@@ -1963,7 +1966,7 @@ static D2D1_RECT_F ComputeImageDisplayRect(HWND hwnd)
 static void DoOpenCropDialog(HWND hwnd)
 {
     if (g_edit.pixels.empty() || g_viewState.editIsAnimated) return;
-    if (g_isSaving.load()) return;
+    if (RefuseWhileSaving(hwnd)) return;
     // Zoom/pan hedefini sıfırla — animasyonlu olarak fit'e döner
     if (g_viewState.zoomTarget != 1.0f || g_viewState.panXTarget != 0.0f || g_viewState.panYTarget != 0.0f)
     {
@@ -2148,7 +2151,7 @@ static void ApplyCropAspectConstraintDrag(float imgW, float imgH, int handle)
 static void DoOpenRotateFreeDialog(HWND hwnd)
 {
     if (g_edit.pixels.empty() || g_viewState.editIsAnimated) return;
-    if (g_isSaving.load()) return;
+    if (RefuseWhileSaving(hwnd)) return;
     g_viewState.rotateFreeAngle        = 0.0f;
     g_viewState.rotateFreeDlgHoverBtn  = 0;
     g_viewState.rotateFreeDlgPressBtn  = 0;
@@ -2260,7 +2263,7 @@ static void ResizePixels(std::vector<uint8_t>& pixels, UINT& w, UINT& h, UINT ne
 static void DoOpenResizeDialog(HWND hwnd)
 {
     if (g_edit.pixels.empty() || g_viewState.editIsAnimated) return;
-    if (g_isSaving.load()) return;
+    if (RefuseWhileSaving(hwnd)) return;
 
     g_viewState.resizeOrigW    = int(g_edit.width);
     g_viewState.resizeOrigH    = int(g_edit.height);
@@ -2373,7 +2376,7 @@ static void DoDelete(HWND hwnd)
 {
     if (g_edit.filePath.empty()) return;
     if (!g_navigator || g_navigator->empty()) return;
-    if (g_isSaving.load()) return;  // the save would bring the deleted file back
+    if (RefuseWhileSaving(hwnd)) return;
 
     if (g_edit.isDirty)
     {
@@ -2400,7 +2403,7 @@ static void DoDelete(HWND hwnd)
 static void DoDiscard(HWND hwnd)
 {
     if (!g_edit.isDirty) return;
-    if (g_isSaving.load()) return;
+    if (RefuseWhileSaving(hwnd)) return;
     g_edit.isDirty         = false;
     g_edit.pixels.clear();   // still the edited pixels; must not reach the decode cache
     g_viewState.editDirty  = false;
@@ -2424,10 +2427,11 @@ static void DoSaveAs(HWND hwnd);
 static void DoSave(HWND hwnd)
 {
     if (!g_edit.isDirty || g_edit.pixels.empty()) return;
-    if (g_isSaving.load()) return;
+    if (RefuseWhileSaving(hwnd)) return;
     if (!CanOverwriteImage(g_edit.filePath, g_edit.format)) { DoSaveAs(hwnd); return; }
 
     g_isSaving.store(true);
+    ShowToast(hwnd, L"Saving…", 0);
     auto* r    = new SaveDoneResult();
     r->generation = g_decodeGeneration.load();
     r->isSaveAs  = false;
@@ -2450,13 +2454,14 @@ static void DoSave(HWND hwnd)
 static void DoSaveAs(HWND hwnd)
 {
     if (!g_edit.isDirty || g_edit.pixels.empty()) return;
-    if (g_isSaving.load()) return;
+    if (RefuseWhileSaving(hwnd)) return;
 
     std::wstring newPath = ShowSaveAsDialog(hwnd, g_edit.filePath);
     if (newPath.empty()) return;
     std::wstring fmt = GetFormatFromPath(newPath);
 
     g_isSaving.store(true);
+    ShowToast(hwnd, L"Saving…", 0);
     auto* r    = new SaveDoneResult();
     r->generation = g_decodeGeneration.load();
     r->isSaveAs  = true;
@@ -2476,7 +2481,6 @@ static void DoSaveAs(HWND hwnd)
     }).detach();
 }
 
-static constexpr UINT kToastHoldMs = 2200;
 static double g_toastStartMs = 0.0;
 static UINT   g_toastHoldMs  = 0;
 
@@ -2501,7 +2505,7 @@ static void Timer_Toast(HWND hwnd)
     InvalidateRect(hwnd, nullptr, FALSE);
 }
 
-static void ShowToast(HWND hwnd, std::wstring text, UINT holdMs, bool done = false)
+static void ShowToast(HWND hwnd, std::wstring text, UINT holdMs, bool done)
 {
     const bool progress = !holdMs && !g_viewState.toastText.empty();
     g_viewState.toastText = std::move(text);
@@ -2509,6 +2513,17 @@ static void ShowToast(HWND hwnd, std::wstring text, UINT holdMs, bool done = fal
     g_toastHoldMs  = holdMs;
     g_toastStartMs = NowMs() - (progress ? Toast::EnterMs : 0.0);
     Timer_Toast(hwnd);
+}
+
+static double g_refusedUntilMs = 0.0;
+
+static bool RefuseWhileSaving(HWND hwnd)
+{
+    if (!g_isSaving.load()) return false;
+    ShowToast(hwnd, g_batchRunning.load() ? L"Still converting the folder. Press Esc to stop it."
+                                          : L"Still saving, try again in a moment", kToastHoldMs);
+    g_refusedUntilMs = NowMs() + kToastHoldMs;
+    return true;
 }
 
 static int g_convertQuality[kConvertFormatCount] = {};
@@ -2564,13 +2579,14 @@ static bool IsModalOpen()
 {
     return g_viewState.showResizeDialog || g_viewState.showRotateFreeDialog
         || g_viewState.showCropDialog   || g_viewState.showDeleteConfirmDialog
-        || g_viewState.showUnsavedWarningDialog || g_viewState.showConvertDialog;
+        || g_viewState.showUnsavedWarningDialog || g_viewState.showConvertDialog
+        || g_viewState.showShortcuts;
 }
 
 static void DoOpenConvertDialog(HWND hwnd)
 {
     if (g_edit.pixels.empty() || g_viewState.editIsAnimated) return;
-    if (g_isSaving.load()) return;
+    if (RefuseWhileSaving(hwnd)) return;
 
     bool hasAlpha = false;
     for (size_t i = 3; i < g_edit.pixels.size(); i += 4)
@@ -2615,7 +2631,7 @@ static void ConvertDlgAdjust(int btnId)
 
 static LRESULT On_WM_BATCH_PROGRESS(HWND hwnd, WPARAM done, LPARAM total)
 {
-    if (g_batchRunning.load())
+    if (g_batchRunning.load() && (g_batchCancel.load() || NowMs() >= g_refusedUntilMs))
         ShowToast(hwnd, g_batchCancel.load() ? std::wstring(L"Stopping…")
             : L"Converting " + std::to_wstring((std::min)(static_cast<LPARAM>(done) + 1, total)) + L" of " + std::to_wstring(total)
               + L" (Esc to stop)", 0);
@@ -3272,6 +3288,29 @@ static bool KeyDown_ConvertDlg(HWND hwnd, WPARAM wParam)
     return true;
 }
 
+static void OpenShortcuts(HWND hwnd)
+{
+    g_viewState.showShortcuts = true;
+    g_viewState.dialogAlpha   = 0.0f;
+    QueryPerformanceCounter(&g_dialogFadeLastTime);
+    SetTimer(hwnd, kDialogFadeTimerID, kAnimIntervalMs, nullptr);
+    ShowControls(hwnd);
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+static void CloseShortcuts(HWND hwnd)
+{
+    g_viewState.showShortcuts = false;
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+static bool KeyDown_Shortcuts(HWND hwnd, WPARAM wParam)
+{
+    if (!g_viewState.showShortcuts) return false;
+    if (wParam == VK_ESCAPE || wParam == VK_RETURN || wParam == VK_F1) CloseShortcuts(hwnd);
+    return true;
+}
+
 static bool KeyDown_DeleteDlg(HWND hwnd, WPARAM wParam)
 {
     if (!g_viewState.showDeleteConfirmDialog && !g_viewState.showUnsavedWarningDialog)
@@ -3450,6 +3489,7 @@ static LRESULT On_WM_KEYDOWN(HWND hwnd, WPARAM wParam)
     if (KeyDown_ResizeDlg(hwnd, wParam))     return 0;
     if (KeyDown_ConvertDlg(hwnd, wParam))    return 0;
     if (KeyDown_DeleteDlg(hwnd, wParam))     return 0;
+    if (KeyDown_Shortcuts(hwnd, wParam))     return 0;
 
     const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
     switch (wParam)
@@ -3517,6 +3557,14 @@ static LRESULT On_WM_KEYDOWN(HWND hwnd, WPARAM wParam)
     case 'S':
         if ((GetKeyState(VK_CONTROL) & 0x8000) && (GetKeyState(VK_SHIFT) & 0x8000))
             DoOpenConvertDialog(hwnd);
+        else if (ctrl)
+        {
+            if (g_edit.isDirty) DoSave(hwnd);
+            else if (!g_edit.pixels.empty()) ShowToast(hwnd, L"No changes to save", kToastHoldMs);
+        }
+        break;
+    case VK_F1:
+        OpenShortcuts(hwnd);
         break;
     }
     return 0;
@@ -3862,6 +3910,7 @@ static LRESULT On_WM_LBUTTONDOWN(HWND hwnd, LPARAM lParam)
     if (LBDown_ResizeDlg(hwnd, mx, my))     return 0;
     if (LBDown_ConvertDlg(hwnd, mx, my))    return 0;
     if (LBDown_DeleteDlg(hwnd, mx, my))     return 0;
+    if (g_viewState.showShortcuts)          return 0;
     LBDown_MainArea(hwnd, mx, my);
     return 0;
 }
@@ -4213,6 +4262,7 @@ static LRESULT On_WM_MOUSEMOVE(HWND hwnd, LPARAM lParam)
     if (MouseMove_ResizeDlg(hwnd, mx, my))     return 0;
     if (MouseMove_ConvertDlg(hwnd, mx, my))    return 0;
     if (MouseMove_DeleteDlg(hwnd, mx, my))     return 0;
+    if (g_viewState.showShortcuts)             return 0;
     MouseMove_Idle(hwnd, mx, my);
     return 0;
 }
@@ -4767,6 +4817,11 @@ static LRESULT On_WM_LBUTTONUP(HWND hwnd, LPARAM lParam)
     if ((r = LBUp_ResizeDlg(hwnd, mx, my))     != -1) return r;
     if ((r = LBUp_ConvertDlg(hwnd, mx, my))    != -1) return r;
     if ((r = LBUp_DeleteDlg(hwnd, mx, my))     != -1) return r;
+    if (g_viewState.showShortcuts)
+    {
+        CloseShortcuts(hwnd);
+        return 0;
+    }
 
     bool wasDragging = g_dragging;
     g_dragging = false;
@@ -5088,6 +5143,9 @@ static LRESULT On_WM_SAVE_DONE(HWND hwnd, LPARAM lParam)
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
+    if (!r->success)      ShowToast(hwnd, L"", 0);
+    else if (r->isSaveAs) ShowToast(hwnd, L"Saved as " + r->savedPath.substr(r->savedPath.find_last_of(L"\\/") + 1), kToastHoldMs, true);
+    else                  ShowToast(hwnd, L"Changes saved", kToastHoldMs, true);
     if (r->success && r->generation != g_decodeGeneration.load())
     {
         ReloadIfShown(hwnd, r->savedPath);

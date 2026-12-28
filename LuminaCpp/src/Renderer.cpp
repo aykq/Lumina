@@ -1635,8 +1635,10 @@ void Renderer::DrawDeleteConfirmDialog(const ViewState& vs, const ImageInfo* inf
     const bool convertFailed = isWarning && vs.noticeKind == 1;
     const bool saveFailed    = isWarning && vs.noticeKind == 2;
     const bool repackFailed  = isWarning && vs.noticeKind == 3;
+    const bool leaving       = isWarning && vs.noticeKind == 4;
     const wchar_t* title   = convertFailed || repackFailed ? L"Conversion Failed"
                            : saveFailed    ? L"Save Failed"
+                           : leaving       ? L"Unsaved Changes"
                            : isWarning     ? L"Cannot Delete" : L"Delete Photo";
     D2D1_RECT_F titleRect  = D2D1::RectF(dlgLeft + kPadX, dlgTop + kPadY,
                                           dlgRight - kPadX, dlgTop + kPadY + 22.0f);
@@ -1660,6 +1662,11 @@ void Renderer::DrawDeleteConfirmDialog(const ViewState& vs, const ImageInfo* inf
     {
         msg = L"The image could not be saved.\n"
               L"Check the destination and try again.";
+    }
+    else if (leaving)
+    {
+        msg = L"This photo has unsaved changes.\n"
+              L"Save them before you go?";
     }
     else if (isWarning)
     {
@@ -1715,7 +1722,16 @@ void Renderer::DrawDeleteConfirmDialog(const ViewState& vs, const ImageInfo* inf
                                   m_btnFormat, outRect, m_whiteBrush);
     };
 
-    if (isWarning)
+    m_dlgDiscardRect = {};
+    if (leaving)
+    {
+        const float w = (kDlgW - 2.0f * kPadX - 2.0f * kBtnGap) / 3.0f;
+        const float x = dlgLeft + kPadX;
+        DrawDlgBtn(m_dlgCancelRect,  x,                       x + w,                         m_separatorBrush, L"Cancel",  1);
+        DrawDlgBtn(m_dlgDiscardRect, x + w + kBtnGap,         x + 2.0f * w + kBtnGap,        m_separatorBrush, L"Discard", 3);
+        DrawDlgBtn(m_dlgDeleteRect,  x + 2.0f * (w + kBtnGap), dlgRight - kPadX,              m_saveBtnBrush,   L"Save",    2);
+    }
+    else if (isWarning)
     {
         // Tek buton: Tamam
         float btnLeft  = dlgLeft  + kPadX;

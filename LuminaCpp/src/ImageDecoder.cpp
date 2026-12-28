@@ -2156,6 +2156,10 @@ bool DecodeImageForThumbnail(const std::wstring& path, UINT targetH,
                     return true;
                 }
                 if (!allowFullHeicDecode) return false;
+                // The Windows decoder would ignore the caller's low priority
+                DecodeOutput full;
+                if (maxThreads == 1 && DecodeHEIFWithLibheif(path, full, 1))
+                    return ScaleToThumbnail(full.pixels, full.width, full.height, targetH, pixelsOut, widthOut, heightOut);
             }
         }
     }

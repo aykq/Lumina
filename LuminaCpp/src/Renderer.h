@@ -218,7 +218,7 @@ struct ViewState
     // Silme onay dialogu
     bool  showDeleteConfirmDialog  = false;  // "Geri Dönüşüm Kutusu'na taşı?" onay ekranı
     bool  showUnsavedWarningDialog = false;  // "Kaydedilmemiş değişiklik" uyarı ekranı
-    int   noticeKind               = 0;      // 1 = conversion failed, 2 = save failed, 3 = lossless repack failed; reset to 0 wherever the unsaved warning is raised
+    int   noticeKind               = 0;      // 1 = conversion failed, 2 = save failed, 3 = lossless repack failed, 4 = asks before leaving an unsaved edit (Save / Discard / Cancel); reset to 0 wherever the unsaved warning is raised
     int   deleteDlgHoverBtn        = 0;      // 0=yok, 1=İptal/Tamam, 2=Sil
     int   deleteDlgPressedBtn      = 0;      // basılı buton (press highlight)
 
@@ -398,6 +398,7 @@ public:
     // Silme onay dialogu buton rect'leri — WndProc hit testi için
     D2D1_RECT_F GetDlgCancelRect() const { return m_dlgCancelRect; }
     D2D1_RECT_F GetDlgDeleteRect() const { return m_dlgDeleteRect; }
+    D2D1_RECT_F GetDlgDiscardRect() const { return m_dlgDiscardRect; }
     bool        IsDeleteDialogVisible() const { return m_dlgVisible; }
 
     // Serbest döndürme dialog rect'leri — WndProc hit testi için
@@ -608,6 +609,7 @@ private:
     // Silme onay dialogu buton rect'leri — her Render'da güncellenir
     D2D1_RECT_F m_dlgCancelRect = {};
     D2D1_RECT_F m_dlgDeleteRect = {};
+    D2D1_RECT_F m_dlgDiscardRect = {};
     bool        m_dlgVisible    = false;
 
 public:

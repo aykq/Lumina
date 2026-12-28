@@ -248,7 +248,8 @@ static std::wstring Open(const wchar_t* name, std::initializer_list<const wchar_
     g_canOverwrite = true;
     g_repack = JpegRepack::None;
     g_bgStarted = true;  // no prefetch: every photo must arrive through WM_DECODE_DONE
-    g_closeAfterSave = false;
+    g_closeAfterSave = g_savingEdit = false;
+    g_leave = g_leaveAfterSave = nullptr;
     g_batchRunning = g_batchCancel = false;
     g_batchSources.clear();
     g_refusedUntilMs = 0;
@@ -345,11 +346,82 @@ TEST("unsaved rotation blocks delete with a warning")
     Key(VK_RETURN);
     CHECK(Exists(d + L"\\b.jpg"));
 }
-TEST("navigating away drops the unsaved edit and never caches it as the file")
+TEST("leaving an unsaved edit asks first: Esc stays, Enter saves and goes on")
+{
+    auto d = Open(L"a.jpg");
+    Key(VK_OEM_6);
+    Key(VK_RIGHT);
+    CHECK(IsLeaveDialogOpen() && Shown() == 'a' && g_navigator->index() == 0);
+    Key(VK_ESCAPE);
+    CHECK(!IsModalOpen() && g_edit.isDirty && fake::destroys == 0);
+    Key(VK_RIGHT); Key(VK_RETURN);
+    REQUIRE(Pump(WM_SAVE_DONE));
+    REQUIRE(g_saves.size() == 1);
+    CHECK(g_saves[0].path == d + L"\\a.jpg");
+    if (Shown() != 'b') Pump(WM_DECODE_DONE);
+    CHECK(Shown() == 'b' && !g_edit.isDirty);
+}
+TEST("a save that fails keeps the photo and the edit instead of leaving")
 {
     Open(L"a.jpg");
     Key(VK_OEM_6);
-    Key(VK_RIGHT); Pump(WM_DECODE_DONE);
+    g_saveResult = false;
+    Key(VK_RIGHT); Key(VK_RETURN);
+    REQUIRE(Pump(WM_SAVE_DONE));
+    CHECK(g_edit.isDirty && g_navigator->index() == 0 && g_viewState.noticeKind == 2);
+    g_canOverwrite = false;
+    Key(VK_ESCAPE);
+    Key(VK_RIGHT); Key(VK_RETURN);  // Save As opens and is cancelled
+    CHECK(!g_isSaving && g_edit.isDirty && !g_leaveAfterSave && g_navigator->index() == 0);
+}
+TEST("closing with an unsaved edit asks, also while a converted copy is being written")
+{
+    auto d = Open(L"a.jpg");
+    Key(VK_OEM_6);
+    Key(VK_ESCAPE);
+    CHECK(fake::destroys == 0 && IsLeaveDialogOpen());
+    AnswerLeaveDlg(nullptr, 3);
+    CHECK(fake::destroys == 1 && g_saves.empty());
+
+    d = Open(L"a.jpg");
+    Key(VK_OEM_6);
+    CloseViewer(nullptr); Key(VK_RETURN);
+    REQUIRE(Pump(WM_SAVE_DONE));
+    CHECK(fake::destroys == 1 && g_saves.size() == 1);
+
+    d = Open(L"a.jpg");
+    Key(VK_OEM_6);
+    g_blockSave = true;
+    fake::dialogAnswer = d + L"\\copy.png";
+    DoOpenConvertDialog(nullptr); Key(VK_RETURN);
+    CHECK(g_isSaving);
+    Key(VK_RIGHT);
+    CHECK(IsLeaveDialogOpen() && g_edit.isDirty);
+    Key(VK_RETURN);
+    CHECK(g_edit.isDirty && g_viewState.toastText.starts_with(L"Still saving"));
+    g_blockSave = false;
+    REQUIRE(Pump(WM_SAVE_DONE));
+    CHECK(g_navigator->index() == 0 && fake::destroys == 0);
+}
+TEST("the wheel does nothing behind an open dialog")
+{
+    Open(L"a.jpg");
+    g_viewState.stripAnimHeight = 5000;
+    auto wheel = [] { On_WM_MOUSEWHEEL(nullptr, MAKEWPARAM(0, 120), MAKELPARAM(0, 4000)); };
+    Key(VK_F1);
+    wheel();
+    CHECK(g_viewState.showShortcuts && Shown() == 'a' && g_viewState.zoomTarget == 1.0f);
+    Key(VK_ESCAPE);
+    wheel(); Pump(WM_DECODE_DONE);
+    CHECK(Shown() == 'b');
+}
+TEST("a discarded edit is dropped on the way out and never cached as the file")
+{
+    Open(L"a.jpg");
+    Key(VK_OEM_6);
+    Key(VK_RIGHT);
+    AnswerLeaveDlg(nullptr, 3);
+    Pump(WM_DECODE_DONE);
     CHECK(!g_edit.isDirty);
     Key(VK_LEFT); Pump(WM_DECODE_DONE);
     CHECK(Shown() == 'a');
@@ -525,7 +597,7 @@ TEST("after that, Right goes to the following photo instead of skipping it")
     Key(VK_OEM_6);
     DeleteFileW((d + L"\\b.jpg").c_str());
     Timer_DirChange(nullptr);
-    Key(VK_RIGHT); REQUIRE(Pump(WM_DECODE_DONE));
+    Key(VK_RIGHT); AnswerLeaveDlg(nullptr, 3); REQUIRE(Pump(WM_DECODE_DONE));
     CHECK(Shown() == 'c');
 }
 TEST("folder emptied then refilled from outside shows the new file")
@@ -596,6 +668,8 @@ TEST("closing the window during a save waits for it, a failed save keeps the win
         Key(VK_RETURN);
         CHECK(WndProc(nullptr, WM_QUERYENDSESSION, 0, 0) == TRUE);
         WndProc(nullptr, WM_CLOSE, 0, 0);
+        CHECK(fake::destroys == 0 && IsLeaveDialogOpen());
+        AnswerLeaveDlg(nullptr, 3);
         CHECK(fake::destroys == 1);
     }
 }

@@ -25,6 +25,7 @@
 #include <chrono>
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <cstdio>              // fopen, fwprintf (disk cache I/O)
 #include "Renderer.h"
 #include "FolderNavigator.h"
@@ -139,6 +140,9 @@ struct EditState
 static EditState g_edit;
 static std::atomic<bool> g_isSaving{false};  // arka plan kayıt devam ediyor mu
 static bool g_closeAfterSave = false;
+static bool g_savingEdit = false;                // Save or Save As, not a converted copy
+static std::function<void()> g_leave;            // waits for the unsaved changes dialog
+static std::function<void()> g_leaveAfterSave;
 
 struct BatchTotals
 {
@@ -214,7 +218,9 @@ struct BgQueue
     std::condition_variable                  cv;
     std::deque<BgJob>                        jobs;
     std::unordered_set<std::wstring>         desired;
-    std::chrono::steady_clock::time_point    heavyAfter{};
+    std::unordered_set<std::wstring>         thumbsRunning;
+    std::chrono::steady_clock::time_point    heavyAfter{};   // Full HEIC jobs
+    std::chrono::steady_clock::time_point    thumbsAfter{};  // HeicThumb jobs
     bool                                     thumbsFirst = true;
     bool                                     stop = false;
 };
@@ -964,9 +970,9 @@ static void TriggerPrefetch()
             g_bg.jobs.push_front({ BgKind::Full, *it });
         const auto now = std::chrono::steady_clock::now();
         g_bg.thumbsFirst = !browsing;
-        g_bg.heavyAfter = browsing ? now : now + kHeavyOpenDelay;
+        g_bg.heavyAfter = g_bg.thumbsAfter = browsing ? now : now + kHeavyOpenDelay;
     }
-    g_bg.cv.notify_one();
+    g_bg.cv.notify_all();
 }
 
 // --- Thumbnail decode yardımcıları ---
@@ -1052,63 +1058,74 @@ static void RunThumbJob(HWND hwnd, const BgJob& job)
         }
     }
     std::lock_guard<std::mutex> lk(g_bg.mutex);
-    if (!g_bg.stop) g_bg.jobs.push_back({ BgKind::HeicThumb, job.path });
+    if (g_bg.stop) return;
+    g_bg.jobs.push_back({ BgKind::HeicThumb, job.path });
+    g_bg.cv.notify_all();
 }
 
-// Windows' HEIC decoder uses its own normal-priority threads: only spacing jobs out limits the load.
 static bool g_bgStarted = false;
+
+static void BackgroundWorker(HWND hwnd, bool thumbsOnly)
+{
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    LowerWorkerPriority();
+    auto wanted  = [&](const BgJob& j) { return !thumbsOnly || j.kind != BgKind::Full; };
+    auto readyAt = [](const BgJob& j)
+    {
+        if (j.kind == BgKind::HeicThumb) return g_bg.thumbsAfter;
+        return j.kind == BgKind::Full && IsHeicPath(j.path) ? g_bg.heavyAfter : std::chrono::steady_clock::time_point{};
+    };
+    for (;;)
+    {
+        BgJob job;
+        {
+            std::unique_lock<std::mutex> lk(g_bg.mutex);
+            for (;;)
+            {
+                if (g_bg.stop) return;
+                const auto now = std::chrono::steady_clock::now();
+                auto it = g_bg.jobs.end();
+                if (g_bg.thumbsFirst)
+                    it = std::find_if(g_bg.jobs.begin(), g_bg.jobs.end(),
+                        [](const BgJob& j) { return j.kind == BgKind::Thumb; });
+                if (it == g_bg.jobs.end())
+                    it = std::find_if(g_bg.jobs.begin(), g_bg.jobs.end(),
+                        [&](const BgJob& j) { return wanted(j) && readyAt(j) <= now; });
+                if (it != g_bg.jobs.end())
+                {
+                    job = std::move(*it);
+                    g_bg.jobs.erase(it);
+                    if (job.kind != BgKind::Full) g_bg.thumbsRunning.insert(job.path);
+                    break;
+                }
+                auto next = (std::chrono::steady_clock::time_point::max)();
+                for (const auto& j : g_bg.jobs) if (wanted(j)) next = (std::min)(next, readyAt(j));
+                if (next == (std::chrono::steady_clock::time_point::max)()) g_bg.cv.wait(lk);
+                else                                                     g_bg.cv.wait_until(lk, next);
+            }
+        }
+        const auto start = std::chrono::steady_clock::now();
+        if (job.kind == BgKind::Full) RunFullJob(hwnd, job.path);
+        else                          RunThumbJob(hwnd, job);
+
+        std::lock_guard<std::mutex> lk(g_bg.mutex);
+        if (g_bg.stop) return;
+        if (job.kind != BgKind::Full) g_bg.thumbsRunning.erase(job.path);
+        else if (IsHeicPath(job.path))
+        {
+            // Windows' HEIC decoder uses its own normal-priority threads: only spacing jobs out limits the load.
+            const auto end = std::chrono::steady_clock::now();
+            g_bg.heavyAfter = end + (std::max)(end - start, std::chrono::steady_clock::duration(kHeavyMinGap));
+        }
+    }
+}
 
 static void StartBackgroundWorker(HWND hwnd)
 {
     if (g_bgStarted) return;
     g_bgStarted = true;
-    std::thread([hwnd]()
-    {
-        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        LowerWorkerPriority();
-        for (;;)
-        {
-            BgJob job;
-            bool  heavy = false;
-            {
-                std::unique_lock<std::mutex> lk(g_bg.mutex);
-                for (;;)
-                {
-                    if (g_bg.stop) return;
-                    const bool heavyReady = std::chrono::steady_clock::now() >= g_bg.heavyAfter;
-                    auto isHeavy = [](const BgJob& j)
-                        { return j.kind == BgKind::HeicThumb || (j.kind == BgKind::Full && IsHeicPath(j.path)); };
-                    auto it = g_bg.jobs.end();
-                    if (g_bg.thumbsFirst)
-                        it = std::find_if(g_bg.jobs.begin(), g_bg.jobs.end(),
-                            [](const BgJob& j) { return j.kind == BgKind::Thumb; });
-                    if (it == g_bg.jobs.end())
-                        it = std::find_if(g_bg.jobs.begin(), g_bg.jobs.end(),
-                            [&](const BgJob& j) { return heavyReady || !isHeavy(j); });
-                    if (it != g_bg.jobs.end())
-                    {
-                        heavy = isHeavy(*it);
-                        job   = std::move(*it);
-                        g_bg.jobs.erase(it);
-                        break;
-                    }
-                    if (g_bg.jobs.empty()) g_bg.cv.wait(lk);
-                    else                   g_bg.cv.wait_until(lk, g_bg.heavyAfter);
-                }
-            }
-            const auto start = std::chrono::steady_clock::now();
-            if (job.kind == BgKind::Full) RunFullJob(hwnd, job.path);
-            else                          RunThumbJob(hwnd, job);
-            if (heavy)
-            {
-                const auto end = std::chrono::steady_clock::now();
-                const auto gap = (std::max)(end - start,
-                    std::chrono::steady_clock::duration(kHeavyMinGap));
-                std::lock_guard<std::mutex> lk(g_bg.mutex);
-                g_bg.heavyAfter = end + gap;
-            }
-        }
-    }).detach();
+    std::thread(BackgroundWorker, hwnd, false).detach();
+    std::thread(BackgroundWorker, hwnd, true).detach();
 }
 
 // --- Tile fetch yardımcıları ---
@@ -1470,9 +1487,10 @@ static void TriggerThumbFetches(HWND hwnd)
     {
         std::lock_guard<std::mutex> lk(g_bg.mutex);
         std::erase_if(g_bg.jobs, [](const BgJob& j) { return j.kind != BgKind::Full; });
-        for (auto& p : missing) g_bg.jobs.push_back({ BgKind::Thumb, std::move(p) });
+        for (auto& p : missing)
+            if (!g_bg.thumbsRunning.count(p)) g_bg.jobs.push_back({ BgKind::Thumb, std::move(p) });
     }
-    g_bg.cv.notify_one();
+    g_bg.cv.notify_all();
 }
 
 // --- Yardımcı: ViewState'in UI alanlarını koruyarak navigasyon ---
@@ -2372,6 +2390,58 @@ static void DoDeleteConfirmed(HWND hwnd)
     }
 }
 
+static void LeavePhoto(HWND hwnd, std::function<void()> go)
+{
+    if (!g_edit.isDirty || g_savingEdit)
+    {
+        go();
+        return;
+    }
+    g_leave = std::move(go);
+    g_viewState.showResizeDialog = g_viewState.showRotateFreeDialog = g_viewState.showCropDialog = false;
+    g_viewState.showConvertDialog = g_viewState.showDeleteConfirmDialog = g_viewState.showShortcuts = false;
+    g_viewState.noticeKind = 4;
+    g_viewState.showUnsavedWarningDialog = true;
+    g_viewState.deleteDlgHoverBtn = g_viewState.deleteDlgPressedBtn = 0;
+    g_viewState.dialogAlpha = 0.0f;
+    QueryPerformanceCounter(&g_dialogFadeLastTime);
+    SetTimer(hwnd, kDialogFadeTimerID, kAnimIntervalMs, nullptr);
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+static bool IsLeaveDialogOpen() { return g_viewState.showUnsavedWarningDialog && g_viewState.noticeKind == 4; }
+
+static int HitTestLeaveDlg(float x, float y)
+{
+    if (!g_renderer || !g_renderer->IsDeleteDialogVisible()) return 0;
+    auto in = [&](const D2D1_RECT_F& r) { return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom; };
+    return in(g_renderer->GetDlgCancelRect()) ? 1 : in(g_renderer->GetDlgDeleteRect()) ? 2 : in(g_renderer->GetDlgDiscardRect()) ? 3 : 0;
+}
+
+static void DoSave(HWND hwnd);
+
+// 1 = cancel, 2 = save, 3 = discard
+static void AnswerLeaveDlg(HWND hwnd, int button)
+{
+    auto go = std::move(g_leave);
+    g_leave = nullptr;
+    g_viewState.showUnsavedWarningDialog = false;
+    g_viewState.deleteDlgHoverBtn = g_viewState.deleteDlgPressedBtn = 0;
+    InvalidateRect(hwnd, nullptr, FALSE);
+    if (button == 2)
+    {
+        DoSave(hwnd);
+        if (g_savingEdit) g_leaveAfterSave = std::move(go);
+    }
+    else if (button == 3)
+    {
+        g_edit.isDirty = false;
+        g_edit.pixels.clear();   // still the edited pixels; must not reach the decode cache
+        g_viewState.editDirty = false;
+        go();
+    }
+}
+
 static void DoDelete(HWND hwnd)
 {
     if (g_edit.filePath.empty()) return;
@@ -2431,6 +2501,7 @@ static void DoSave(HWND hwnd)
     if (!CanOverwriteImage(g_edit.filePath, g_edit.format)) { DoSaveAs(hwnd); return; }
 
     g_isSaving.store(true);
+    g_savingEdit = true;
     ShowToast(hwnd, L"Saving…", 0);
     auto* r    = new SaveDoneResult();
     r->generation = g_decodeGeneration.load();
@@ -2461,6 +2532,7 @@ static void DoSaveAs(HWND hwnd)
     std::wstring fmt = GetFormatFromPath(newPath);
 
     g_isSaving.store(true);
+    g_savingEdit = true;
     ShowToast(hwnd, L"Saving…", 0);
     auto* r    = new SaveDoneResult();
     r->generation = g_decodeGeneration.load();
@@ -3313,6 +3385,12 @@ static bool KeyDown_Shortcuts(HWND hwnd, WPARAM wParam)
 
 static bool KeyDown_DeleteDlg(HWND hwnd, WPARAM wParam)
 {
+    if (IsLeaveDialogOpen())
+    {
+        if (wParam == VK_ESCAPE)      AnswerLeaveDlg(hwnd, 1);
+        else if (wParam == VK_RETURN) AnswerLeaveDlg(hwnd, 2);
+        return true;
+    }
     if (!g_viewState.showDeleteConfirmDialog && !g_viewState.showUnsavedWarningDialog)
         return false;
     if (wParam == VK_ESCAPE)
@@ -3476,9 +3554,11 @@ static LRESULT On_WM_CHAR(HWND hwnd, WPARAM ch)
 
 static void CloseViewer(HWND hwnd)
 {
-    g_batchCancel.store(true);
-    if (g_isSaving.load()) g_closeAfterSave = true;
-    else                   DestroyWindow(hwnd);
+    LeavePhoto(hwnd, [hwnd] {
+        g_batchCancel.store(true);
+        if (g_isSaving.load()) g_closeAfterSave = true;
+        else                   DestroyWindow(hwnd);
+    });
 }
 
 static LRESULT On_WM_KEYDOWN(HWND hwnd, WPARAM wParam)
@@ -3537,13 +3617,13 @@ static LRESULT On_WM_KEYDOWN(HWND hwnd, WPARAM wParam)
         if (GetKeyState(VK_CONTROL) & 0x8000)
             DoRotateCCW(hwnd);
         else if (g_navigator && !g_navigator->empty())
-            NavigateTo(hwnd, g_navigator->prev());
+            LeavePhoto(hwnd, [hwnd] { NavigateTo(hwnd, g_navigator->prev()); });
         break;
     case VK_RIGHT:
         if (GetKeyState(VK_CONTROL) & 0x8000)
             DoRotateCW(hwnd);
         else if (g_navigator && !g_navigator->empty())
-            NavigateTo(hwnd, g_navigator->next());
+            LeavePhoto(hwnd, [hwnd] { NavigateTo(hwnd, g_navigator->next()); });
         break;
     case VK_OEM_4:
         DoRotateCCW(hwnd);
@@ -3741,6 +3821,13 @@ static bool LBDown_ConvertDlg(HWND hwnd, float mx, float my)
 
 static bool LBDown_DeleteDlg(HWND hwnd, float mx, float my)
 {
+    if (IsLeaveDialogOpen())
+    {
+        g_viewState.deleteDlgPressedBtn = HitTestLeaveDlg(mx, my);
+        SetCapture(hwnd);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return true;
+    }
     if (!g_viewState.showDeleteConfirmDialog && !g_viewState.showUnsavedWarningDialog)
         return false;
     if (g_renderer && g_renderer->IsDeleteDialogVisible())
@@ -4079,6 +4166,13 @@ static bool MouseMove_ConvertDlg(HWND hwnd, float mx, float my)
 
 static bool MouseMove_DeleteDlg(HWND hwnd, float mx, float my)
 {
+    if (IsLeaveDialogOpen())
+    {
+        const int hover = HitTestLeaveDlg(mx, my);
+        if (hover != g_viewState.deleteDlgHoverBtn) InvalidateRect(hwnd, nullptr, FALSE);
+        g_viewState.deleteDlgHoverBtn = hover;
+        return true;
+    }
     if (!g_viewState.showDeleteConfirmDialog && !g_viewState.showUnsavedWarningDialog)
         return false;
     if (g_renderer && g_renderer->IsDeleteDialogVisible())
@@ -4489,6 +4583,15 @@ static LRESULT LBUp_ConvertDlg(HWND hwnd, float mx, float my)
 
 static LRESULT LBUp_DeleteDlg(HWND hwnd, float mx, float my)
 {
+    if (IsLeaveDialogOpen())
+    {
+        const int button = g_viewState.deleteDlgPressedBtn;
+        g_viewState.deleteDlgPressedBtn = 0;
+        ReleaseCapture();
+        InvalidateRect(hwnd, nullptr, FALSE);
+        if (button && HitTestLeaveDlg(mx, my) == button) AnswerLeaveDlg(hwnd, button);
+        return 0;
+    }
     if (!g_viewState.showDeleteConfirmDialog && !g_viewState.showUnsavedWarningDialog)
         return -1;
     int pressed = g_viewState.deleteDlgPressedBtn;
@@ -4618,8 +4721,7 @@ static LRESULT LBUp_Strip(HWND hwnd, float mx, float my)
         int offset = g_renderer->GetThumbClickOffset(mx, my);
         if (offset != INT_MIN && offset != 0 && g_navigator && !g_navigator->empty())
         {
-            const std::wstring& path = g_navigator->jump(offset);
-            NavigateTo(hwnd, path);
+            LeavePhoto(hwnd, [hwnd, offset] { NavigateTo(hwnd, g_navigator->jump(offset)); });
         }
     }
     return 0;
@@ -4876,10 +4978,7 @@ static LRESULT On_WM_LBUTTONUP(HWND hwnd, LPARAM lParam)
         {
             g_viewState.panX = g_panAtDragStartX;
             g_viewState.panY = g_panAtDragStartY;
-            const std::wstring& path = g_clickIsLeft
-                ? g_navigator->prev()
-                : g_navigator->next();
-            NavigateTo(hwnd, path);
+            LeavePhoto(hwnd, [hwnd, left = g_clickIsLeft] { NavigateTo(hwnd, left ? g_navigator->prev() : g_navigator->next()); });
         }
     }
     g_mouseInArrowZone = false;
@@ -4890,6 +4989,7 @@ static LRESULT On_WM_LBUTTONUP(HWND hwnd, LPARAM lParam)
 
 static LRESULT On_WM_MOUSEWHEEL(HWND hwnd, WPARAM wParam, LPARAM lParam)
 {
+    if (IsModalOpen() && !g_viewState.showRotateFreeDialog) return 0;
     int delta = GET_WHEEL_DELTA_WPARAM(wParam);
     POINT cursor;
     cursor.x = GET_X_LPARAM(lParam);
@@ -4917,19 +5017,14 @@ static LRESULT On_WM_MOUSEWHEEL(HWND hwnd, WPARAM wParam, LPARAM lParam)
         return 0;
     }
 
-    if (g_viewState.stripAnimHeight > 0.0f && g_navigator && !g_navigator->empty())
+    if (g_viewState.stripAnimHeight > 0.0f && g_navigator && !g_navigator->empty() && !IsModalOpen())
     {
         if (cy >= wndH - g_viewState.stripAnimHeight)
         {
-            if (delta > 0)
-                NavigateTo(hwnd, g_navigator->next());
-            else
-                NavigateTo(hwnd, g_navigator->prev());
+            LeavePhoto(hwnd, [hwnd, delta] { NavigateTo(hwnd, delta > 0 ? g_navigator->next() : g_navigator->prev()); });
             return 0;
         }
     }
-
-    if (g_viewState.showCropDialog) return 0;
 
     float newZoom = g_viewState.zoomTarget * (delta > 0 ? 1.15f : (1.0f / 1.15f));
     ApplyZoom(hwnd, cx, cy, newZoom);
@@ -5103,6 +5198,10 @@ static LRESULT On_WM_SAVE_DONE(HWND hwnd, LPARAM lParam)
     auto* r = reinterpret_cast<SaveDoneResult*>(lParam);
     g_isSaving.store(false);
     g_batchRunning.store(false);
+    g_savingEdit = false;
+    auto leave = std::move(g_leaveAfterSave);
+    g_leaveAfterSave = nullptr;
+    if (!r->success || r->generation != g_decodeGeneration.load()) leave = nullptr;
     const bool close = g_closeAfterSave && r->success;
     g_closeAfterSave = false;
     if (close)
@@ -5224,6 +5323,7 @@ static LRESULT On_WM_SAVE_DONE(HWND hwnd, LPARAM lParam)
     }
     delete r;
     InvalidateRect(hwnd, nullptr, FALSE);
+    if (leave) leave();
     return 0;
 }
 
@@ -5379,12 +5479,14 @@ static void OpenDropped(HWND hwnd, const std::vector<std::wstring>& paths)
         return;
     }
 
-    delete g_navigator;
-    g_navigator = new FolderNavigator(photo);
-    StartBackgroundWorker(hwnd);
-    NavigateTo(hwnd, photo);
-    if (!g_navigator->directory().empty())
-        StartDirectoryWatcher(hwnd, g_navigator->directory());
+    LeavePhoto(hwnd, [hwnd, photo] {
+        delete g_navigator;
+        g_navigator = new FolderNavigator(photo);
+        StartBackgroundWorker(hwnd);
+        NavigateTo(hwnd, photo);
+        if (!g_navigator->directory().empty())
+            StartDirectoryWatcher(hwnd, g_navigator->directory());
+    });
 }
 
 static LRESULT On_WM_DROPFILES(HWND hwnd, HDROP drop)

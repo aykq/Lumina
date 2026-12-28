@@ -133,7 +133,7 @@ regsvr32 "x64\Release\LuminaShell.dll"
 regsvr32 /u "x64\Release\LuminaShell.dll"
 ```
 
-**HEIC decode notu:** Lumina önce işletim sistemi codec'ini (HEIF Image Extensions, GPU hızlandırmalı, çoğu Windows 11 22H2+ sistemine kurulu gelir) dener. Yoksa otomatik olarak dahili libheif decoder'a geçer.
+**HEIC decode notu:** Lumina 8 bit HEIC fotoğrafları ekran kartının kendi video çözücüsüyle açar, ek codec gerekmez. Bunun mümkün olmadığı yerde otomatik olarak dahili libheif decoder'ı veya Windows codec'ini kullanır.
 
 ## Katkı
 

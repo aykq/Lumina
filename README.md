@@ -132,7 +132,7 @@ regsvr32 "x64\Release\LuminaShell.dll"
 regsvr32 /u "x64\Release\LuminaShell.dll"
 ```
 
-**HEIC decoding note:** Lumina first tries the OS codec (HEIF Image Extensions, GPU-accelerated, pre-installed on most Windows 11 22H2+ systems). If unavailable, it falls back to the bundled libheif decoder automatically.
+**HEIC decoding note:** Lumina decodes 8-bit HEIC photos with the graphics card's own video decoder, no extra codec needed. Where that is not possible it uses the bundled libheif decoder or the Windows codec automatically.
 
 ## Contributing
 
